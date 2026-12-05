@@ -1174,6 +1174,16 @@ def init_db():
         )
     """)
 
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS join_requests (
+            chat_id TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            username TEXT DEFAULT '',
+            created_at INTEGER DEFAULT 0,
+            PRIMARY KEY (chat_id, user_id)
+        )
+    """)
+
     if SUPER_ADMIN_ID:
         cur.execute(
             "INSERT OR IGNORE INTO admins (user_id, role, added_by, created_at) VALUES (?, 'superadmin', 0, ?)",
@@ -1393,6 +1403,42 @@ def remove_required_channel(row_id):
     conn.close()
 
 
+def record_join_request(chat_id, user_id, username=""):
+    try:
+        cid = str(chat_id).strip()
+        uid = int(user_id)
+        uname = str(username or "").strip().lstrip("@").lower()
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            INSERT OR REPLACE INTO join_requests (chat_id, user_id, username, created_at)
+            VALUES (?, ?, ?, ?)
+        """, (cid, uid, uname, int(time.time())))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[JOIN_REQ] Ошибка сохранения заявки: {e}")
+
+
+def has_join_request(target_chat, user_id):
+    try:
+        uid = int(user_id)
+        raw_ref = str(target_chat).strip()
+        clean_uname = raw_ref.lstrip("@").lower()
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("""
+            SELECT 1 FROM join_requests
+            WHERE user_id = ? AND (chat_id = ? OR (username != '' AND username = ?))
+            LIMIT 1
+        """, (uid, raw_ref, clean_uname))
+        row = cur.fetchone()
+        conn.close()
+        return row is not None
+    except Exception:
+        return False
+
+
 def check_user_subscriptions(user_id, item_platform="pc"):
     if not user_id or is_admin(user_id):
         return []
@@ -1411,12 +1457,28 @@ def check_user_subscriptions(user_id, item_platform="pc"):
         target_chat = ch["chat_id"]
         if str(target_chat).lstrip("-").isdigit():
             target_chat = int(target_chat)
+
+        is_ok = False
         try:
             member = bot.get_chat_member(target_chat, int(user_id))
             status = getattr(member, "status", "left")
-            if status in ("left", "kicked"):
-                missing.append(ch)
+            if status not in ("left", "kicked"):
+                is_ok = True
         except Exception:
+            pass
+
+        if not is_ok:
+            if has_join_request(target_chat, user_id):
+                is_ok = True
+            elif not str(target_chat).lstrip("-").isdigit():
+                try:
+                    chat_obj = bot.get_chat(target_chat)
+                    if has_join_request(chat_obj.id, user_id):
+                        is_ok = True
+                except Exception:
+                    pass
+
+        if not is_ok:
             missing.append(ch)
 
     return missing
@@ -3108,6 +3170,17 @@ def on_text(message):
 # ==========================================
 #   ТОЧКА ВХОДА
 # ==========================================
+@bot.chat_join_request_handler()
+def handle_chat_join_request(join_req):
+    try:
+        chat = getattr(join_req, "chat", None)
+        user = getattr(join_req, "from_user", None)
+        if chat and user:
+            record_join_request(chat.id, user.id, getattr(chat, "username", "") or "")
+    except Exception as e:
+        print(f"[JOIN_REQ] Ошибка обработки заявки: {e}")
+
+
 def main():
     init_db()
     me = establish_telegram_connection()
@@ -3139,7 +3212,7 @@ def main():
     try:
         while True:
             try:
-                bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
+                bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25, allowed_updates=["message", "callback_query", "chat_join_request"])
             except KeyboardInterrupt:
                 raise
             except Exception as e:
