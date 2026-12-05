@@ -24,15 +24,40 @@ import threading
 import subprocess
 import traceback
 import urllib.parse
+import shutil
 import urllib.request
+from datetime import datetime
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-os.chdir(SCRIPT_DIR)
+
+# Автоопределение постоянной директории для БД на Bothost / сервере
+def resolve_data_dir():
+    for env_key in ("DB_DIR", "DATA_DIR", "PERSISTENT_DIR", "BOTHOST_DATA_DIR"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return os.path.abspath(val)
+    env_db_path = (os.environ.get("DB_PATH") or "").strip()
+    if env_db_path:
+        return os.path.dirname(os.path.abspath(env_db_path))
+    for candidate in ("/data", "/storage", "/persistent", "/app/data"):
+        if os.path.isdir(candidate) and os.access(candidate, os.W_OK):
+            return candidate
+    return SCRIPT_DIR
+
+DATA_DIR = resolve_data_dir()
+os.makedirs(DATA_DIR, exist_ok=True)
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+os.makedirs(BACKUP_DIR, exist_ok=True)
+
+try:
+    os.chdir(DATA_DIR)
+except Exception:
+    pass
 
 # ==========================================
 #   НАСТРОЙКИ БОТА
 # ==========================================
-BOT_TOKEN = "9125026974:AAFaBao8c61dRJAO8EF8MDJsYQr_VqEfxBo"
+BOT_TOKEN = (os.environ.get("BOT_TOKEN") or "9125026974:AAFaBao8c61dRJAO8EF8MDJsYQr_VqEfxBo").strip()
 
 # ==========================================
 #   ТЕМНЫЙ МИНИМАЛИСТИЧНЫЙ СТИЛЬ И 20 КАСТОМНЫХ ИКОНОК
@@ -332,7 +357,18 @@ SUPER_ADMIN_ID = 0
 # Локальный прокси при необходимости (например, "socks5h://127.0.0.1:10808")
 PROXY_URL = ""
 
-DB_PATH = os.path.join(SCRIPT_DIR, "xtys_vault.db")
+_ENV_DB_PATH = (os.environ.get("DB_PATH") or "").strip()
+DB_PATH = os.path.abspath(_ENV_DB_PATH) if _ENV_DB_PATH else os.path.join(DATA_DIR, "xtys_vault.db")
+
+# Если старая база лежала в SCRIPT_DIR, а DATA_DIR отличается — переносим её автоматически
+_LEGACY_DB_PATH = os.path.join(SCRIPT_DIR, "xtys_vault.db")
+if os.path.abspath(_LEGACY_DB_PATH) != os.path.abspath(DB_PATH):
+    if os.path.exists(_LEGACY_DB_PATH) and not os.path.exists(DB_PATH):
+        try:
+            shutil.copy2(_LEGACY_DB_PATH, DB_PATH)
+            print(f"[DB] База перенесена из {_LEGACY_DB_PATH} в {DB_PATH}")
+        except Exception as _migrate_err:
+            print(f"[DB] Ошибка переноса базы: {_migrate_err}")
 
 FILTER_CATEGORIES = [
     "FPS Boost",
@@ -941,10 +977,105 @@ def send_tab_banner(chat_id, banner_key, text, reply_markup=None, disable_web_pa
 # ==========================================
 #   БАЗА ДАННЫХ (SQLite)
 # ==========================================
+DB_WRITE_LOCK = threading.Lock()
+
+
 def get_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=30000;")
+    except Exception:
+        pass
     return conn
+
+
+def flush_db_wal():
+    """Сбрасывает WAL-журнал в основной файл xtys_vault.db для безопасного сохранения на Bothost."""
+    try:
+        with DB_WRITE_LOCK:
+            conn = sqlite3.connect(DB_PATH, timeout=30.0)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            conn.close()
+    except Exception:
+        pass
+
+
+def create_db_backup(tag="auto", keep_last=8):
+    """Создаёт консистентную копию SQLite БД в BACKUP_DIR и возвращает путь к файлу."""
+    if not os.path.exists(DB_PATH):
+        return ""
+    flush_db_wal()
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_tag = re.sub(r"[^a-zA-Z0-9_-]", "", str(tag or "auto")) or "auto"
+    backup_path = os.path.join(BACKUP_DIR, f"xtys_vault_{safe_tag}_{ts}.db")
+    with DB_WRITE_LOCK:
+        src_conn = sqlite3.connect(DB_PATH, timeout=30.0)
+        dst_conn = sqlite3.connect(backup_path)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+    try:
+        files = sorted(
+            [
+                os.path.join(BACKUP_DIR, fn)
+                for fn in os.listdir(BACKUP_DIR)
+                if fn.startswith("xtys_vault_") and fn.endswith(".db")
+            ],
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        for old_f in files[keep_last:]:
+            try:
+                os.remove(old_f)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return backup_path
+
+
+def send_db_backup_to_chat(chat_id, caption_prefix="Резервная копия БД"):
+    """Отправляет файл xtys_vault.db в Telegram, чтобы база гарантированно не потерялась."""
+    b_path = create_db_backup(tag="tg")
+    if not b_path or not os.path.exists(b_path):
+        return False
+    size_str = format_file_size(os.path.getsize(b_path))
+    with open(b_path, "rb") as f:
+        bot.send_document(
+            chat_id,
+            f,
+            visible_file_name="xtys_vault.db",
+            caption=(
+                f"<blockquote>{ui_icon('pack')} <b>{escape_html(caption_prefix)}</b>\n"
+                f"{ui_icon('size')} Размер: <code>{size_str}</code>\n"
+                f"{ui_icon('info')} Путь на хосте: <code>{escape_html(DB_PATH)}</code></blockquote>"
+            ),
+        )
+    return True
+
+
+def start_db_maintenance_worker():
+    """Фоновый поток: каждые 15 минут сбрасывает WAL на диск и каждые 6 часов делает локальный бекап."""
+    def _worker():
+        last_backup = time.time()
+        while True:
+            time.sleep(900)
+            flush_db_wal()
+            if time.time() - last_backup >= 21600:
+                try:
+                    create_db_backup(tag="sched", keep_last=8)
+                    last_backup = time.time()
+                except Exception:
+                    pass
+
+    threading.Thread(target=_worker, daemon=True).start()
 
 
 def init_db():
@@ -1641,6 +1772,9 @@ def get_admin_panel_inline():
         ik_btn("Автопак эмодзи", icon_key="info", style="primary", callback_data="adm_auto_pack"),
         ik_btn("Свои эмодзи", icon_key="cfg", callback_data="adm_emoji_help"),
     )
+    ikb.row(
+        ik_btn("База данных (Бекап)", icon_key="pack", style="success", callback_data="adm_db_menu"),
+    )
     return ikb
 
 
@@ -1959,6 +2093,18 @@ def cmd_id(message):
     bot.send_message(message.chat.id, f"ID: <code>{message.from_user.id}</code>")
 
 
+@bot.message_handler(commands=["backup", "db"])
+def cmd_backup_db(message):
+    register_user(message.from_user)
+    if not is_admin(message.from_user.id):
+        bot.send_message(message.chat.id, "⊘ Команда доступна только администраторам.")
+        return
+    try:
+        send_db_backup_to_chat(message.chat.id, caption_prefix="Резервная копия xtys_vault.db")
+    except Exception as e:
+        bot.send_message(message.chat.id, f"<blockquote>{ui_icon('lock')} Ошибка бекапа: <code>{escape_html(e)}</code></blockquote>")
+
+
 @bot.message_handler(commands=["setup_pack"])
 def cmd_setup_pack(message):
     register_user(message.from_user)
@@ -2059,6 +2205,55 @@ def on_photo(message):
 def on_document(message):
     user_id = message.from_user.id
     state = admin_states.get(user_id)
+
+    if state == "db_restore_wait" and is_admin(user_id):
+        doc = message.document
+        fname = (doc.file_name or "").lower()
+        if not (fname.endswith(".db") or fname.endswith(".sqlite") or fname.endswith(".sqlite3")):
+            bot.send_message(
+                message.chat.id,
+                f"<blockquote>{ui_icon('lock')} Отправьте файл базы данных с расширением <code>.db</code> (например, <code>xtys_vault.db</code>).</blockquote>",
+            )
+            return
+        try:
+            create_db_backup(tag="before_restore")
+            file_info = bot.get_file(doc.file_id)
+            raw_bytes = bot.download_file(file_info.file_path)
+            if not raw_bytes.startswith(b"SQLite format 3\x00"):
+                bot.send_message(
+                    message.chat.id,
+                    f"<blockquote>{ui_icon('lock')} Файл не является корректной базой SQLite 3.</blockquote>",
+                )
+                return
+            tmp_restore = os.path.join(BACKUP_DIR, f"restore_tmp_{int(time.time())}.db")
+            with open(tmp_restore, "wb") as tf:
+                tf.write(raw_bytes)
+            with DB_WRITE_LOCK:
+                src_c = sqlite3.connect(tmp_restore)
+                dst_c = sqlite3.connect(DB_PATH, timeout=30.0)
+                try:
+                    src_c.backup(dst_c)
+                finally:
+                    dst_c.close()
+                    src_c.close()
+            try:
+                os.remove(tmp_restore)
+            except Exception:
+                pass
+            flush_db_wal()
+            init_db()
+            admin_states.pop(user_id, None)
+            bot.send_message(
+                message.chat.id,
+                f"<blockquote>{ui_icon('check')} <b>База данных успешно восстановлена!</b>\n"
+                f"{ui_icon('info')} Сохранена по пути: <code>{escape_html(DB_PATH)}</code></blockquote>",
+            )
+        except Exception as e:
+            bot.send_message(
+                message.chat.id,
+                f"<blockquote>{ui_icon('lock')} Ошибка восстановления БД: <code>{escape_html(e)}</code></blockquote>",
+            )
+        return
 
     if state == "upload_media" and is_admin(user_id):
         doc = message.document
@@ -2587,6 +2782,48 @@ def on_callback(call):
         bot.send_message(call.message.chat.id, f"<blockquote>{ui_icon('check')} Доставлено: <b>{sent}</b> · ошибок: <b>{failed}</b></blockquote>")
         return
 
+    if data == "adm_db_menu" and is_admin(user_id):
+        bot.answer_callback_query(call.id)
+        flush_db_wal()
+        db_size = format_file_size(os.path.getsize(DB_PATH)) if os.path.exists(DB_PATH) else "0 Б"
+        ikb = types.InlineKeyboardMarkup()
+        ikb.row(
+            ik_btn("Скачать БД (.db)", icon_key="downloads", style="primary", callback_data="adm_db_export"),
+            ik_btn("Загрузить БД (.db)", icon_key="pack", style="success", callback_data="adm_db_import"),
+        )
+        ikb.row(ik_btn("Назад", callback_data="adm_home"))
+        bot.send_message(
+            call.message.chat.id,
+            f"<blockquote>{ui_icon('pack')} <b>Управление базой данных (Bothost)</b>\n"
+            f"{ui_icon('info')} <b>Путь:</b> <code>{escape_html(DB_PATH)}</code>\n"
+            f"{ui_icon('size')} <b>Размер:</b> <code>{db_size}</code>\n"
+            f"{ui_icon('desc')} Режим записи: <code>WAL + автосброс</code>\n\n"
+            f"Вы можете скачать актуальный файл <code>xtys_vault.db</code> или загрузить сохранённую копию для восстановления.</blockquote>",
+            reply_markup=ikb,
+        )
+        return
+
+    if data == "adm_db_export" and is_admin(user_id):
+        bot.answer_callback_query(call.id, "Готовлю файл БД...")
+        try:
+            send_db_backup_to_chat(call.message.chat.id, caption_prefix="Актуальная база данных xtys")
+        except Exception as e:
+            bot.send_message(call.message.chat.id, f"<blockquote>{ui_icon('lock')} Ошибка выгрузки БД: <code>{escape_html(e)}</code></blockquote>")
+        return
+
+    if data == "adm_db_import" and is_admin(user_id):
+        bot.answer_callback_query(call.id)
+        admin_states[user_id] = "db_restore_wait"
+        ikb = types.InlineKeyboardMarkup()
+        ikb.add(ik_btn("Отмена", style="danger", callback_data="adm_home"))
+        bot.send_message(
+            call.message.chat.id,
+            f"<blockquote>{ui_icon('pack')} <b>Восстановление базы данных</b>\n"
+            f"Отправьте файл <code>xtys_vault.db</code> в этот чат (текущая база перед заменой автоматически сохранится в <code>backups/</code>):</blockquote>",
+            reply_markup=ikb,
+        )
+        return
+
 
 # ==========================================
 #   ОБРАБОТЧИК ТЕКСТОВЫХ СООБЩЕНИЙ
@@ -2892,21 +3129,27 @@ def main():
     except Exception:
         pass
 
+    start_db_maintenance_worker()
+
     print("==================================================")
     print(f"  [OK] Бот xtys (@{me.username}) запущен!")
+    print(f"  [DB] Путь к базе: {DB_PATH}")
     print("==================================================")
 
-    while True:
-        try:
-            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
-        except KeyboardInterrupt:
-            raise
-        except Exception as e:
-            err_text = str(e)
-            if "409" in err_text or "Conflict" in err_text:
-                print("\n[ОШИБКА] Этот бот уже запущен в другом окне!")
-                break
-            time.sleep(5)
+    try:
+        while True:
+            try:
+                bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                err_text = str(e)
+                if "409" in err_text or "Conflict" in err_text:
+                    print("\n[ОШИБКА] Этот бот уже запущен в другом окне!")
+                    break
+                time.sleep(5)
+    finally:
+        flush_db_wal()
 
 
 if __name__ == "__main__":
@@ -2917,4 +3160,6 @@ if __name__ == "__main__":
     except Exception:
         traceback.print_exc()
     finally:
-        input("\nНажмите Enter, чтобы закрыть окно...")
+        flush_db_wal()
+        if sys.stdin and sys.stdin.isatty() and os.name == "nt":
+            input("\nНажмите Enter, чтобы закрыть окно...")
