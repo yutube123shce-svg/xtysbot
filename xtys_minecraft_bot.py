@@ -57,7 +57,7 @@ except Exception:
 # ==========================================
 #   НАСТРОЙКИ БОТА
 # ==========================================
-BOT_TOKEN = (os.environ.get("BOT_TOKEN") or "9125026974:AAFaBao8c61dRJAO8EF8MDJsYQr_VqEfxBo").strip()
+BOT_TOKEN = (os.environ.get("BOT_TOKEN") or "9261412722:AAEXS53h0Zq7E1XoLjlRU2VxjSIXJfGwP70").strip()
 
 # ==========================================
 #   ТЕМНЫЙ МИНИМАЛИСТИЧНЫЙ СТИЛЬ И 20 КАСТОМНЫХ ИКОНОК
@@ -1184,6 +1184,29 @@ def init_db():
         )
     """)
 
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS click_links (
+            code TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            clicks INTEGER NOT NULL DEFAULT 0,
+            unique_users INTEGER NOT NULL DEFAULT 0,
+            new_users INTEGER NOT NULL DEFAULT 0,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at INTEGER DEFAULT 0
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS click_link_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            code TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            is_new_user INTEGER NOT NULL DEFAULT 0,
+            clicked_at INTEGER DEFAULT 0,
+            UNIQUE(code, user_id)
+        )
+    """)
+
     if SUPER_ADMIN_ID:
         cur.execute(
             "INSERT OR IGNORE INTO admins (user_id, role, added_by, created_at) VALUES (?, 'superadmin', 0, ?)",
@@ -1439,14 +1462,12 @@ def has_join_request(target_chat, user_id):
         return False
 
 
-def check_user_subscriptions(user_id, item_platform="pc"):
-    if not user_id or is_admin(user_id):
-        return []
-
+def get_subscription_statuses(user_id, item_platform="pc"):
     channels = get_required_channels(item_platform)
-    if not channels:
-        return []
+    if not channels or not user_id or is_admin(user_id):
+        return [], []
 
+    statuses = []
     missing = []
     seen_chats = set()
     for ch in channels:
@@ -1478,9 +1499,17 @@ def check_user_subscriptions(user_id, item_platform="pc"):
                 except Exception:
                     pass
 
+        ch_info = dict(ch)
+        ch_info["is_subscribed"] = is_ok
+        statuses.append(ch_info)
         if not is_ok:
-            missing.append(ch)
+            missing.append(ch_info)
 
+    return statuses, missing
+
+
+def check_user_subscriptions(user_id, item_platform="pc"):
+    _, missing = get_subscription_statuses(user_id, item_platform)
     return missing
 
 
@@ -1505,12 +1534,20 @@ def platform_label(platform):
     return "Все версии"
 
 
-def category_label(category):
+def category_label(category, platform=None):
     if category == "cfg":
-        return "Конфиг"
+        return "Аддон" if platform == "mobile" else "Конфиг"
     if category == "mod":
         return "Мод"
     return "Ресурспак"
+
+
+def category_plural_label(category, platform=None):
+    if category == "cfg":
+        return "Аддоны" if platform == "mobile" else "Конфиги"
+    if category == "mod":
+        return "Моды"
+    return "Ресурспаки"
 
 
 def create_pack_item(platform, category, title, description, tags, author_name, photo_file_id, doc_file_id, file_name, file_size, added_by):
@@ -1637,7 +1674,7 @@ def format_item_card_html(item, footer_hint=""):
     size_val = escape_html(item.get("file_size") or "ZIP")
     dl_val = item.get("downloads", 0)
     plat_val = platform_label(item.get("platform", "pc"))
-    cat_val = category_label(item.get("category", "rp"))
+    cat_val = category_label(item.get("category", "rp"), item.get("platform", "pc"))
 
     p_ico = platform_icon(item.get("platform", "pc"))
     c_ico = category_icon(item.get("category", "rp"))
@@ -1661,9 +1698,9 @@ def deliver_item_to_user_dm(target_chat_id, item_id):
     if not item:
         return False, "Файл не найден в каталоге.", []
 
-    missing = check_user_subscriptions(target_chat_id, item.get("platform", "pc"))
+    all_statuses, missing = get_subscription_statuses(target_chat_id, item.get("platform", "pc"))
     if missing:
-        return False, "SUB_REQUIRED", missing
+        return False, "SUB_REQUIRED", all_statuses
 
     if not item.get("doc_file_id"):
         return False, "У этой карточки отсутствует прикреплённый архив.", []
@@ -1757,15 +1794,43 @@ def send_platform_prompt(chat_id, text=None):
 def send_platform_categories(chat_id, plat):
     ikb = types.InlineKeyboardMarkup()
     ikb.add(ik_btn("Ресурспаки", icon_key="rp", style="primary", callback_data=f"browse:{plat}:rp"))
+    cfg_btn_title = "Аддоны" if plat == "mobile" else "Конфиги"
     ikb.row(
-        ik_btn("Конфиги", icon_key="cfg", callback_data=f"browse:{plat}:cfg"),
+        ik_btn(cfg_btn_title, icon_key="cfg", callback_data=f"browse:{plat}:cfg"),
         ik_btn("Моды", icon_key="mod", callback_data=f"browse:{plat}:mod"),
+    )
+    ikb.row(
+        ik_btn("Топ по скачкам", icon_key="top_dl", callback_data=f"top:downloads:{plat}"),
+        ik_btn("Топ по рейтингу", icon_key="top_rating", callback_data=f"top:rating:{plat}"),
     )
     banner_key = "mobile" if plat == "mobile" else "pc"
     send_tab_banner(
         chat_id,
         banner_key,
         f"<blockquote>{platform_icon(plat)} <b>{platform_label(plat)}</b>\n{ui_icon('rp')} Выберите категорию:</blockquote>",
+        reply_markup=ikb,
+    )
+
+
+
+
+def send_top_platform_prompt(chat_id, sort_mode="downloads"):
+    is_rating = sort_mode in ("rating", "reviews")
+    mode_key = "rating" if is_rating else "downloads"
+    ico = ui_icon("top_rating") if is_rating else ui_icon("top_dl")
+    title = "Топ по рейтингу" if is_rating else "Топ по скачкам"
+    banner_key = "top_rating" if is_rating else "top_downloads"
+
+    ikb = types.InlineKeyboardMarkup()
+    ikb.row(
+        ik_btn("На телефон", icon_key="phone", style="primary", callback_data=f"top:{mode_key}:mobile"),
+        ik_btn("Компьютер", icon_key="pc", style="primary", callback_data=f"top:{mode_key}:pc"),
+    )
+    ikb.add(ik_btn("Все платформы", icon_key="pack", callback_data=f"top:{mode_key}:all"))
+    send_tab_banner(
+        chat_id,
+        banner_key,
+        f"<blockquote>{ico} <b>{title}</b>\n{ui_icon('search')} Выберите платформу:</blockquote>",
         reply_markup=ikb,
     )
 
@@ -1790,24 +1855,199 @@ def send_support_message(chat_id):
         )
 
 
-def send_subscription_gate_dm(chat_id, missing_channels, item_id):
+def send_subscription_gate_dm(chat_id, channels_status, item_id, message_id=None, show_toast_text=None):
     ikb = types.InlineKeyboardMarkup()
-    for ch in missing_channels:
-        ikb.add(ik_btn(f"Подписаться: {ch['title']}", icon_key="link", style="primary", url=ch["invite_url"]))
-    ikb.add(ik_btn("Проверить подписку", icon_key="check", style="success", callback_data=f"get_item:{item_id}"))
+    status_lines = []
+    done_cnt = 0
+    total_cnt = len(channels_status)
 
-    bot.send_message(
-        chat_id,
-        f"<blockquote>{ui_icon('lock')} <b>Доступ ограничен</b>\n"
-        f"{ui_icon('desc')} Подпишитесь на каналы ниже, чтобы получить файл:</blockquote>",
-        reply_markup=ikb,
+    for ch in channels_status:
+        sub_ok = bool(ch.get("is_subscribed"))
+        if sub_ok:
+            done_cnt += 1
+            status_lines.append(f"{ui_icon('check')} <b>{escape_html(ch['title'])}</b> — <i>Подписан</i>")
+            ikb.add(ik_btn(f"✓ {ch['title']} (Подписан)", style="success", url=ch["invite_url"]))
+        else:
+            status_lines.append(f"{ui_icon('lock')} <b>{escape_html(ch['title'])}</b> — <i>Не подписан</i>")
+            ikb.add(ik_btn(f"Подписаться: {ch['title']}", icon_key="link", style="primary", url=ch["invite_url"]))
+
+    ikb.add(ik_btn(f"Проверить подписку ({done_cnt}/{total_cnt})", icon_key="check", style="success", callback_data=f"chk_sub:{item_id}"))
+
+    gate_text = (
+        f"<blockquote>{ui_icon('lock')} <b>Доступ ограничен ({done_cnt} из {total_cnt})</b>\n"
+        f"{ui_icon('desc')} Подпишитесь на все каналы ниже, чтобы получить файл:\n\n"
+        + "\n".join(status_lines)
+        + "</blockquote>"
     )
+    if message_id:
+        try:
+            bot.edit_message_text(gate_text, chat_id=chat_id, message_id=message_id, reply_markup=ikb)
+            return
+        except Exception:
+            pass
+    bot.send_message(chat_id, gate_text, reply_markup=ikb)
+
+
+
+# ==========================================
+#   КЛИКОВЫЕ ССЫЛКИ (DEEP-LINKS) И СТАТИСТИКА
+# ==========================================
+def sanitize_link_code(raw_code):
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]", "", (raw_code or "").strip()).lower()
+    return cleaned[:32]
+
+
+def build_click_url(code):
+    uname = (get_bot_username() or "").strip()
+    if not uname:
+        return f"/start ref_{code}"
+    return f"https://t.me/{uname}?start=ref_{code}"
+
+
+def create_click_link(code, title):
+    clean_code = sanitize_link_code(code)
+    if not clean_code:
+        return False, "Код ссылки должен содержать только латинские буквы, цифры, <code>_</code> или <code>-</code>."
+    clean_title = (title or "").strip()[:80] or clean_code
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT code FROM click_links WHERE code = ?", (clean_code,))
+    if cur.fetchone():
+        conn.close()
+        return False, f"Ссылка с кодом <code>{escape_html(clean_code)}</code> уже существует."
+
+    cur.execute(
+        "INSERT INTO click_links (code, title, clicks, unique_users, new_users, is_active, created_at) VALUES (?, ?, 0, 0, 0, 1, ?)",
+        (clean_code, clean_title, int(time.time())),
+    )
+    conn.commit()
+    conn.close()
+    return True, clean_code
+
+
+def record_click_link(code, user_id, is_new_user=False):
+    clean_code = sanitize_link_code(code)
+    if not clean_code:
+        return None
+
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM click_links WHERE code = ? AND is_active = 1", (clean_code,))
+    row = cur.fetchone()
+    if not row:
+        conn.close()
+        return None
+
+    now_ts = int(time.time())
+    cur.execute("SELECT 1 FROM click_link_events WHERE code = ? AND user_id = ?", (clean_code, int(user_id)))
+    already_clicked = cur.fetchone() is not None
+
+    if not already_clicked:
+        cur.execute(
+            "INSERT INTO click_link_events (code, user_id, is_new_user, clicked_at) VALUES (?, ?, ?, ?)",
+            (clean_code, int(user_id), 1 if is_new_user else 0, now_ts),
+        )
+        cur.execute(
+            "UPDATE click_links SET clicks = clicks + 1, unique_users = unique_users + 1, new_users = new_users + ? WHERE code = ?",
+            (1 if is_new_user else 0, clean_code),
+        )
+    else:
+        cur.execute(
+            "UPDATE click_links SET clicks = clicks + 1 WHERE code = ?",
+            (clean_code,),
+        )
+
+    conn.commit()
+    cur.execute("SELECT * FROM click_links WHERE code = ?", (clean_code,))
+    updated = dict(cur.fetchone())
+    conn.close()
+    return updated
+
+
+def get_all_click_links():
+    conn = get_db()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM click_links ORDER BY clicks DESC, created_at DESC")
+    rows = [dict(r) for r in cur.fetchall()]
+    conn.close()
+    return rows
+
+
+def toggle_click_link(code):
+    clean_code = sanitize_link_code(code)
+    conn = get_db()
+    conn.execute("UPDATE click_links SET is_active = CASE WHEN is_active = 1 THEN 0 ELSE 1 END WHERE code = ?", (clean_code,))
+    conn.commit()
+    conn.close()
+
+
+def delete_click_link(code):
+    clean_code = sanitize_link_code(code)
+    conn = get_db()
+    conn.execute("DELETE FROM click_link_events WHERE code = ?", (clean_code,))
+    conn.execute("DELETE FROM click_links WHERE code = ?", (clean_code,))
+    conn.commit()
+    conn.close()
+
+
+def show_click_links_admin(chat_id, message_id=None):
+    links = get_all_click_links()
+    total_clicks = sum(int(x.get("clicks") or 0) for x in links)
+    total_uniq = sum(int(x.get("unique_users") or 0) for x in links)
+    total_new = sum(int(x.get("new_users") or 0) for x in links)
+
+    lines = [
+        f"<blockquote>{ui_icon('link')} <b>Кликовые ссылки и статистика переходов</b>",
+        f"{ui_icon('info')} <b>Всего ссылок:</b> {len(links)}",
+        f"{ui_icon('downloads')} <b>Всего кликов:</b> {total_clicks} · <b>Уник.:</b> {total_uniq} · <b>Новых:</b> {total_new}",
+        "",
+    ]
+
+    ikb = types.InlineKeyboardMarkup()
+    ikb.row(
+        ik_btn("Создать ссылку", icon_key="link", style="primary", callback_data="adm_cl_new"),
+        ik_btn("Обновить", icon_key="check", callback_data="adm_cl_panel"),
+    )
+
+    if not links:
+        lines.append("<i>Ссылок пока нет. Нажмите «Создать ссылку», чтобы получить ссылку для постов или рекламы.</i>")
+    else:
+        for item in links[:15]:
+            code = item["code"]
+            title = escape_html(item["title"])
+            clicks = int(item.get("clicks") or 0)
+            uniq = int(item.get("unique_users") or 0)
+            new_u = int(item.get("new_users") or 0)
+            status_lbl = "Активна" if item.get("is_active") else "Пауза"
+            url = escape_html(build_click_url(code))
+            lines.append(
+                f"{ui_icon('pack')} <b>{title}</b> (<code>{escape_html(code)}</code>) — <i>{status_lbl}</i>\n"
+                f"   Кликов: <b>{clicks}</b> · Уник.: <b>{uniq}</b> · Новых: <b>{new_u}</b>\n"
+                f"   <code>{url}</code>"
+            )
+            ikb.row(
+                ik_btn(f"{'Пауза' if item.get('is_active') else 'Вкл'}: {code}", callback_data=f"adm_cl_toggle:{code}"),
+                ik_btn(f"Удалить: {code}", style="danger", callback_data=f"adm_cl_del:{code}"),
+            )
+
+    lines.append("</blockquote>")
+    ikb.row(ik_btn("Назад в админку", icon_key="crown", callback_data="adm_home"))
+    text = "\n".join(lines)
+
+    if message_id:
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=ikb, disable_web_page_preview=True)
+            return
+        except Exception:
+            pass
+    bot.send_message(chat_id, text, reply_markup=ikb, disable_web_page_preview=True)
 
 
 def get_admin_panel_inline():
     ikb = types.InlineKeyboardMarkup()
     ikb.row(
-        ik_btn("Конфиг (Телефон)", icon_key="phone", callback_data="adm_add:mobile:cfg"),
+        ik_btn("Аддон (Телефон)", icon_key="phone", callback_data="adm_add:mobile:cfg"),
         ik_btn("Конфиг (ПК)", icon_key="pc", callback_data="adm_add:pc:cfg"),
     )
     ikb.row(
@@ -1835,6 +2075,7 @@ def get_admin_panel_inline():
         ik_btn("Свои эмодзи", icon_key="cfg", callback_data="adm_emoji_help"),
     )
     ikb.row(
+        ik_btn("Кликовые ссылки", icon_key="link", style="primary", callback_data="adm_cl_panel"),
         ik_btn("База данных (Бекап)", icon_key="pack", style="success", callback_data="adm_db_menu"),
     )
     return ikb
@@ -1859,10 +2100,11 @@ def show_admin_panel(chat_id, user_id):
 
     text = (
         f"<blockquote>{ui_icon('crown')} <b>Панель управления xtys (/admin)</b>\n"
-        f"{ui_icon('cfg')} <b>Конфигов:</b> {cfg_cnt}\n"
+        f"{ui_icon('cfg')} <b>Конфигов / Аддонов:</b> {cfg_cnt}\n"
         f"{ui_icon('rp')} <b>Ресурспаков:</b> {rp_cnt}\n"
         f"{ui_icon('mod')} <b>Модов:</b> {mod_cnt}\n"
         f"{ui_icon('lock')} <b>Каналов в ОП:</b> {len(channels)}\n"
+        f"{ui_icon('link')} <b>Кликовых ссылок:</b> {len(get_all_click_links())} (кликов: {sum(int(x.get('clicks') or 0) for x in get_all_click_links())})\n"
         f"{ui_icon('support')} <b>Поддержка:</b> <code>{escape_html(sup_url)}</code></blockquote>"
     )
     send_tab_banner(chat_id, "admin", text, reply_markup=get_admin_panel_inline(), disable_web_page_preview=True)
@@ -1971,7 +2213,7 @@ def finalize_admin_upload_with_description(chat_id, user_id, description_html=""
     )
 
     plat_label = platform_label(platform)
-    cat_label = category_label(category)
+    cat_label = category_label(category, platform)
     ikb = types.InlineKeyboardMarkup()
     if category == "rp":
         ikb.row(
@@ -2086,6 +2328,12 @@ def send_items_feed_with_photos(chat_id, items, title_header, page_key, offset=0
 
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
+    _conn_chk = get_db()
+    _cur_chk = _conn_chk.cursor()
+    _cur_chk.execute("SELECT 1 FROM users WHERE user_id = ?", (message.from_user.id,))
+    _is_new_user = _cur_chk.fetchone() is None
+    _conn_chk.close()
+
     became_super = register_user(message.from_user)
     user_id = message.from_user.id
 
@@ -2099,6 +2347,10 @@ def cmd_start(message):
             pack_created_url = f"https://t.me/addemoji/{p_name}"
 
     parts = (message.text or "").split(maxsplit=1)
+    if len(parts) == 2 and parts[1].strip().startswith("ref_"):
+        ref_code = parts[1].strip()[4:]
+        record_click_link(ref_code, user_id, is_new_user=_is_new_user)
+
     if len(parts) == 2 and parts[1].startswith("item_"):
         raw_id = parts[1].replace("item_", "").strip()
         if raw_id.isdigit():
@@ -2125,7 +2377,7 @@ def cmd_start(message):
         f"<blockquote>{ui_icon('info')} <b>xtys · Каталог файлов Minecraft</b>\n"
         f"{ui_icon('check')} <b>Профиль:</b> {fname}\n"
         f"{ui_icon('pc')} <b>Платформы:</b> На телефон (Bedrock), Компьютер (Java)\n"
-        f"{ui_icon('rp')} <b>Разделы:</b> Конфиги, Ресурспаки, Моды\n"
+        f"{ui_icon('rp')} <b>Разделы:</b> ПК (Конфиги, Ресурспаки, Моды) · Телефон (Аддоны, Ресурспаки, Моды)\n"
         f"{ui_icon('search')} <b>Поиск:</b> напишите название в чат (<code>FPS</code>, <code>PvP</code>, <code>SoftShades</code>){admin_note}</blockquote>"
     )
 
@@ -2375,6 +2627,45 @@ def on_callback(call):
                 pass
         return
 
+    if data.startswith("chk_sub:"):
+        item_id = int(data.split(":", 1)[1])
+        item = get_item_by_id(item_id)
+        if not item:
+            bot.answer_callback_query(call.id, "Файл не найден", show_alert=True)
+            return
+        all_statuses, missing = get_subscription_statuses(call.message.chat.id, item.get("platform", "pc"))
+        if missing:
+            done_cnt = len(all_statuses) - len(missing)
+            bot.answer_callback_query(
+                call.id,
+                f"Подписано: {done_cnt} из {len(all_statuses)}. Подпишитесь на оставшиеся каналы!",
+                show_alert=True,
+            )
+            send_subscription_gate_dm(
+                call.message.chat.id,
+                all_statuses,
+                item_id,
+                message_id=call.message.message_id,
+            )
+            return
+        bot.answer_callback_query(call.id, "✓ Все подписки подтверждены! Выдаю файл...")
+        try:
+            bot.edit_message_text(
+                f"<blockquote>{ui_icon('check')} <b>Все подписки подтверждены!</b>\n"
+                f"{ui_icon('downloads')} Отправляю файл в чат...</blockquote>",
+                chat_id=call.message.chat.id,
+                message_id=call.message.message_id,
+            )
+        except Exception:
+            pass
+        ok, msg, all_statuses = deliver_item_to_user_dm(call.message.chat.id, item_id)
+        if not ok:
+            if msg == "SUB_REQUIRED":
+                send_subscription_gate_dm(call.message.chat.id, all_statuses, item_id)
+            else:
+                bot.send_message(call.message.chat.id, f"<blockquote>{ui_icon('lock')} {escape_html(msg)}</blockquote>")
+        return
+
     if data.startswith("get_item:"):
         item_id = int(data.split(":", 1)[1])
         bot.answer_callback_query(call.id, "Выдаю из сундука...")
@@ -2399,16 +2690,28 @@ def on_callback(call):
         return
 
     if data.startswith("top:"):
-        sort_mode = data.split(":", 1)[1]
+        parts = data.split(":")
+        sort_mode = parts[1]
+        plat_choice = parts[2] if len(parts) > 2 else ""
         bot.answer_callback_query(call.id)
-        if sort_mode in ("rating", "reviews"):
-            items = get_items_filtered(None, None, viewer_user_id=user_id, sort_by="rating")
-            header = f"{ui_icon('top_rating')} <b>Топ файлов по рейтингу (по убыванию)</b>"
-            pkey = "top_rating"
+
+        norm_mode = "rating" if sort_mode in ("rating", "reviews") else "downloads"
+        if not plat_choice:
+            send_top_platform_prompt(call.message.chat.id, norm_mode)
+            return
+
+        p_arg = plat_choice if plat_choice in ("mobile", "pc") else None
+        plat_suffix = f" · {platform_label(p_arg)}" if p_arg else " · Все платформы"
+        if norm_mode == "rating":
+            items = get_items_filtered(p_arg, None, viewer_user_id=user_id, sort_by="rating")
+            header = f"{ui_icon('top_rating')} <b>Топ файлов по рейтингу{plat_suffix}</b>"
+            pkey = f"top_rating_{plat_choice}"
+            bkey = "top_rating"
         else:
-            items = get_items_filtered(None, None, viewer_user_id=user_id, sort_by="downloads")
-            header = f"{ui_icon('top_dl')} <b>Топ файлов по скачиваниям (по убыванию)</b>"
-            pkey = "top_downloads"
+            items = get_items_filtered(p_arg, None, viewer_user_id=user_id, sort_by="downloads")
+            header = f"{ui_icon('top_dl')} <b>Топ файлов по скачиваниям{plat_suffix}</b>"
+            pkey = f"top_downloads_{plat_choice}"
+            bkey = "top_downloads"
         send_items_feed_with_photos(
             call.message.chat.id,
             items,
@@ -2416,7 +2719,7 @@ def on_callback(call):
             pkey,
             offset=0,
             viewer_user_id=user_id,
-            banner_key=pkey,
+            banner_key=bkey,
         )
         return
 
@@ -2424,8 +2727,10 @@ def on_callback(call):
         _, page_key, offset_str = data.split(":", 2)
         offset = int(offset_str)
         bot.answer_callback_query(call.id)
-        if page_key == "top_downloads":
-            items = get_items_filtered(None, None, viewer_user_id=user_id, sort_by="downloads")
+        if page_key.startswith("top_downloads"):
+            p_raw = page_key.split("_", 2)[2] if len(page_key.split("_")) >= 3 else "all"
+            p_arg = p_raw if p_raw in ("mobile", "pc") else None
+            items = get_items_filtered(p_arg, None, viewer_user_id=user_id, sort_by="downloads")
             send_items_feed_with_photos(
                 call.message.chat.id,
                 items,
@@ -2434,13 +2739,15 @@ def on_callback(call):
                 offset=offset,
                 viewer_user_id=user_id,
             )
-        elif page_key in ("top_rating", "top_reviews"):
-            items = get_items_filtered(None, None, viewer_user_id=user_id, sort_by="rating")
+        elif page_key.startswith("top_rating") or page_key.startswith("top_reviews"):
+            p_raw = page_key.split("_", 2)[2] if len(page_key.split("_")) >= 3 else "all"
+            p_arg = p_raw if p_raw in ("mobile", "pc") else None
+            items = get_items_filtered(p_arg, None, viewer_user_id=user_id, sort_by="rating")
             send_items_feed_with_photos(
                 call.message.chat.id,
                 items,
                 f"{ui_icon('top_rating')} <b>Топ по рейтингу (продолжение)</b>",
-                "top_rating",
+                page_key,
                 offset=offset,
                 viewer_user_id=user_id,
             )
@@ -2486,7 +2793,7 @@ def on_callback(call):
         p_arg = None if plat == "all" else plat
         c_arg = None if cat == "all" else cat
         cat_banner = cat if cat in ("cfg", "rp", "mod") else "catalog"
-        cat_header = f"{category_icon(cat)} <b>{platform_label(plat)} · {category_label(cat) if cat != 'all' else 'Все категории'}</b>"
+        cat_header = f"{category_icon(cat)} <b>{platform_label(plat)} · {category_plural_label(cat, plat) if cat != 'all' else 'Все категории'}</b>"
         items = get_items_filtered(p_arg, c_arg, viewer_user_id=user_id)
         if not items:
             send_tab_banner(
@@ -2598,7 +2905,7 @@ def on_callback(call):
         upload_drafts[user_id] = {"platform": plat, "category": cat}
 
         plat_name = platform_label(plat)
-        cat_name = category_label(cat)
+        cat_name = category_label(cat, plat)
         total_steps = 3 if cat == "rp" else 2
         ikb = types.InlineKeyboardMarkup()
         ikb.add(ik_btn("Отмена", style="danger", callback_data="adm_home"))
@@ -2709,7 +3016,7 @@ def on_callback(call):
         item_id = int(data.split(":", 1)[1])
         item = get_item_by_id(item_id)
         if item and item.get("category") in ("cfg", "mod"):
-            bot.answer_callback_query(call.id, "Для модов и конфигов категории отключены", show_alert=True)
+            bot.answer_callback_query(call.id, "Для модов, конфигов и аддонов теги отключены", show_alert=True)
             return
         bot.answer_callback_query(call.id)
         admin_states[user_id] = f"edit_tags:{item_id}"
@@ -2873,6 +3180,40 @@ def on_callback(call):
             bot.send_message(call.message.chat.id, f"<blockquote>{ui_icon('lock')} Ошибка выгрузки БД: <code>{escape_html(e)}</code></blockquote>")
         return
 
+    if data == "adm_cl_panel" and is_admin(user_id):
+        bot.answer_callback_query(call.id)
+        admin_states.pop(user_id, None)
+        show_click_links_admin(call.message.chat.id, message_id=call.message.message_id)
+        return
+
+    if data == "adm_cl_new" and is_admin(user_id):
+        bot.answer_callback_query(call.id)
+        admin_states[user_id] = "cl_enter_code"
+        ikb = types.InlineKeyboardMarkup()
+        ikb.add(ik_btn("Отмена", style="danger", callback_data="adm_cl_panel"))
+        bot.send_message(
+            call.message.chat.id,
+            f"<blockquote>{ui_icon('link')} <b>Создание кликовой ссылки (Шаг 1 из 2)</b>\n"
+            f"Введите короткий <b>код ссылки</b> (только латиница, цифры, <code>_</code> или <code>-</code>).\n"
+            f"Например: <code>youtube</code>, <code>tiktok_1</code>, <code>tg_post</code>:</blockquote>",
+            reply_markup=ikb,
+        )
+        return
+
+    if data.startswith("adm_cl_toggle:") and is_admin(user_id):
+        code = data.split(":", 1)[1]
+        toggle_click_link(code)
+        bot.answer_callback_query(call.id, "Статус ссылки обновлён")
+        show_click_links_admin(call.message.chat.id, message_id=call.message.message_id)
+        return
+
+    if data.startswith("adm_cl_del:") and is_admin(user_id):
+        code = data.split(":", 1)[1]
+        delete_click_link(code)
+        bot.answer_callback_query(call.id, "Ссылка удалена")
+        show_click_links_admin(call.message.chat.id, message_id=call.message.message_id)
+        return
+
     if data == "adm_db_import" and is_admin(user_id):
         bot.answer_callback_query(call.id)
         admin_states[user_id] = "db_restore_wait"
@@ -2958,6 +3299,62 @@ def on_text(message):
             set_setting("support_url", clean)
             admin_states.pop(user_id, None)
             bot.send_message(chat_id, f"<blockquote>{ui_icon('check')} Поддержка обновлена: <code>{escape_html(clean)}</code></blockquote>")
+            return
+
+        if state == "cl_enter_code":
+            clean_code = sanitize_link_code(text)
+            if not clean_code:
+                bot.send_message(
+                    chat_id,
+                    f"<blockquote>{ui_icon('lock')} Код должен содержать только латинские буквы, цифры, <code>_</code> или <code>-</code>. Попробуйте ещё раз:</blockquote>",
+                )
+                return
+            conn_c = get_db()
+            cur_c = conn_c.cursor()
+            cur_c.execute("SELECT 1 FROM click_links WHERE code = ?", (clean_code,))
+            exists_c = cur_c.fetchone() is not None
+            conn_c.close()
+            if exists_c:
+                bot.send_message(
+                    chat_id,
+                    f"<blockquote>{ui_icon('lock')} Ссылка с кодом <code>{escape_html(clean_code)}</code> уже существует. Введите другой код:</blockquote>",
+                )
+                return
+
+            admin_states[user_id] = f"cl_enter_title:{clean_code}"
+            ikb = types.InlineKeyboardMarkup()
+            ikb.add(ik_btn("Отмена", style="danger", callback_data="adm_cl_panel"))
+            bot.send_message(
+                chat_id,
+                f"<blockquote>{ui_icon('desc')} <b>Создание кликовой ссылки (Шаг 2 из 2)</b>\n"
+                f"Код: <code>{escape_html(clean_code)}</code>\n"
+                f"Введите понятное <b>название источника</b> (например: <code>Ролик на YouTube</code> или <code>Пост в канале</code>):</blockquote>",
+                reply_markup=ikb,
+            )
+            return
+
+        if isinstance(state, str) and state.startswith("cl_enter_title:"):
+            clean_code = state.split(":", 1)[1]
+            ok_cl, res_cl = create_click_link(clean_code, text)
+            admin_states.pop(user_id, None)
+            if not ok_cl:
+                bot.send_message(chat_id, f"<blockquote>{ui_icon('lock')} {res_cl}</blockquote>")
+                return
+            ready_url = build_click_url(res_cl)
+            ikb = types.InlineKeyboardMarkup()
+            ikb.row(
+                ik_btn("Все ссылки и статистика", icon_key="link", style="primary", callback_data="adm_cl_panel"),
+                ik_btn("В админку", icon_key="crown", callback_data="adm_home"),
+            )
+            bot.send_message(
+                chat_id,
+                f"<blockquote>{ui_icon('check')} <b>Кликовая ссылка создана!</b>\n"
+                f"{ui_icon('desc')} <b>Название:</b> {escape_html(text.strip()[:80])}\n"
+                f"{ui_icon('link')} <b>Готовая ссылка (нажмите чтобы скопировать):</b>\n"
+                f"<code>{escape_html(ready_url)}</code></blockquote>",
+                reply_markup=ikb,
+                disable_web_page_preview=True,
+            )
             return
 
         if state == "upload_enter_desc":
@@ -3109,29 +3506,11 @@ def on_text(message):
         return
 
     if text in ("Топ по скачкам", "▲ Топ по скачкам", "📈 Топ по скачкам"):
-        items = get_items_filtered(None, None, viewer_user_id=user_id, sort_by="downloads")
-        send_items_feed_with_photos(
-            chat_id,
-            items,
-            f"{ui_icon('top_dl')} <b>Топ файлов по скачиваниям (по убыванию)</b>",
-            "top_downloads",
-            offset=0,
-            viewer_user_id=user_id,
-            banner_key="top_downloads",
-        )
+        send_top_platform_prompt(chat_id, "downloads")
         return
 
     if text in ("Топ по рейтингу", "✦ Топ по рейтингу", "🏆 Топ по рейтингу", "✦ Топ по отзывам", "Топ по отзывам"):
-        items = get_items_filtered(None, None, viewer_user_id=user_id, sort_by="rating")
-        send_items_feed_with_photos(
-            chat_id,
-            items,
-            f"{ui_icon('top_rating')} <b>Топ файлов по рейтингу (по убыванию)</b>",
-            "top_rating",
-            offset=0,
-            viewer_user_id=user_id,
-            banner_key="top_rating",
-        )
+        send_top_platform_prompt(chat_id, "rating")
         return
 
     if text in ("На телефон", "Компьютер", "▣ На телефон", "⌘ Компьютер", "📱 На телефон", "💻 Компьютер"):
