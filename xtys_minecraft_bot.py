@@ -57,7 +57,7 @@ except Exception:
 # ==========================================
 #   НАСТРОЙКИ БОТА
 # ==========================================
-BOT_TOKEN = (os.environ.get("BOT_TOKEN") or "9261412722:AAEXS53h0Zq7E1XoLjlRU2VxjSIXJfGwP70").strip()
+BOT_TOKEN = (os.environ.get("BOT_TOKEN") or "9125026974:AAFaBao8c61dRJAO8EF8MDJsYQr_VqEfxBo").strip()
 
 # ==========================================
 #   ТЕМНЫЙ МИНИМАЛИСТИЧНЫЙ СТИЛЬ И 20 КАСТОМНЫХ ИКОНОК
@@ -1118,7 +1118,9 @@ def init_db():
             tags TEXT DEFAULT 'FPS Boost,PvP',
             author_name TEXT DEFAULT 'xtys',
             photo_file_id TEXT DEFAULT '',
+            media_type TEXT DEFAULT 'photo',
             doc_file_id TEXT DEFAULT '',
+            extra_files TEXT DEFAULT '[]',
             file_name TEXT DEFAULT '',
             file_size TEXT DEFAULT '',
             downloads INTEGER DEFAULT 0,
@@ -1133,6 +1135,10 @@ def init_db():
         cur.execute("ALTER TABLE items ADD COLUMN platform TEXT DEFAULT 'pc'")
     if "author_name" not in item_cols:
         cur.execute("ALTER TABLE items ADD COLUMN author_name TEXT DEFAULT 'xtys'")
+    if "media_type" not in item_cols:
+        cur.execute("ALTER TABLE items ADD COLUMN media_type TEXT DEFAULT 'photo'")
+    if "extra_files" not in item_cols:
+        cur.execute("ALTER TABLE items ADD COLUMN extra_files TEXT DEFAULT '[]'")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS ratings (
@@ -1191,10 +1197,16 @@ def init_db():
             clicks INTEGER NOT NULL DEFAULT 0,
             unique_users INTEGER NOT NULL DEFAULT 0,
             new_users INTEGER NOT NULL DEFAULT 0,
+            passed_op INTEGER NOT NULL DEFAULT 0,
             is_active INTEGER NOT NULL DEFAULT 1,
             created_at INTEGER DEFAULT 0
         )
     """)
+
+    cur.execute("PRAGMA table_info(click_links)")
+    cl_cols = [r["name"] for r in cur.fetchall()]
+    if "passed_op" not in cl_cols:
+        cur.execute("ALTER TABLE click_links ADD COLUMN passed_op INTEGER NOT NULL DEFAULT 0")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS click_link_events (
@@ -1202,10 +1214,19 @@ def init_db():
             code TEXT NOT NULL,
             user_id INTEGER NOT NULL,
             is_new_user INTEGER NOT NULL DEFAULT 0,
+            passed_op INTEGER NOT NULL DEFAULT 0,
+            passed_op_at INTEGER DEFAULT 0,
             clicked_at INTEGER DEFAULT 0,
             UNIQUE(code, user_id)
         )
     """)
+
+    cur.execute("PRAGMA table_info(click_link_events)")
+    cle_cols = [r["name"] for r in cur.fetchall()]
+    if "passed_op" not in cle_cols:
+        cur.execute("ALTER TABLE click_link_events ADD COLUMN passed_op INTEGER NOT NULL DEFAULT 0")
+    if "passed_op_at" not in cle_cols:
+        cur.execute("ALTER TABLE click_link_events ADD COLUMN passed_op_at INTEGER DEFAULT 0")
 
     if SUPER_ADMIN_ID:
         cur.execute(
@@ -1550,12 +1571,61 @@ def category_plural_label(category, platform=None):
     return "Ресурспаки"
 
 
-def create_pack_item(platform, category, title, description, tags, author_name, photo_file_id, doc_file_id, file_name, file_size, added_by):
+def plural_files(count):
+    n = abs(int(count))
+    if 11 <= (n % 100) <= 19:
+        word = "файлов"
+    elif n % 10 == 1:
+        word = "файл"
+    elif 2 <= (n % 10) <= 4:
+        word = "файла"
+    else:
+        word = "файлов"
+    return f"{n} {word}"
+
+
+def get_item_files_list(item):
+    if not item:
+        return []
+    raw_extra = item.get("extra_files")
+    parsed = []
+    if raw_extra:
+        try:
+            data = json.loads(raw_extra) if isinstance(raw_extra, str) else raw_extra
+            if isinstance(data, list):
+                for entry in data:
+                    if isinstance(entry, dict) and entry.get("file_id"):
+                        parsed.append({
+                            "file_id": str(entry["file_id"]),
+                            "file_name": str(entry.get("file_name") or "pack.zip"),
+                            "file_size": str(entry.get("file_size") or "ZIP"),
+                        })
+        except Exception:
+            parsed = []
+    if parsed:
+        return parsed
+    if item.get("doc_file_id"):
+        return [{
+            "file_id": str(item["doc_file_id"]),
+            "file_name": str(item.get("file_name") or "pack.zip"),
+            "file_size": str(item.get("file_size") or "ZIP"),
+        }]
+    return []
+
+
+def send_item_media(chat_id, media_file_id, media_type="photo", caption=None, reply_markup=None):
+    mtype = (media_type or "photo").strip().lower()
+    if mtype == "video":
+        return bot.send_video(chat_id, media_file_id, caption=caption, reply_markup=reply_markup)
+    return bot.send_photo(chat_id, media_file_id, caption=caption, reply_markup=reply_markup)
+
+
+def create_pack_item(platform, category, title, description, tags, author_name, photo_file_id, doc_file_id, file_name, file_size, added_by, media_type="photo", extra_files="[]"):
     conn = get_db()
     cur = conn.cursor()
     cur.execute("""
-        INSERT INTO items (platform, category, title, description, tags, author_name, photo_file_id, doc_file_id, file_name, file_size, downloads, added_by, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+        INSERT INTO items (platform, category, title, description, tags, author_name, photo_file_id, media_type, doc_file_id, extra_files, file_name, file_size, downloads, added_by, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
     """, (
         platform if platform in ("mobile", "pc") else "pc",
         category if category in ("cfg", "rp", "mod") else "rp",
@@ -1564,7 +1634,9 @@ def create_pack_item(platform, category, title, description, tags, author_name, 
         tags,
         author_name or "xtys",
         photo_file_id,
+        "video" if media_type == "video" else "photo",
         doc_file_id,
+        extra_files if isinstance(extra_files, str) else json.dumps(extra_files or [], ensure_ascii=False),
         file_name,
         file_size,
         int(added_by),
@@ -1678,10 +1750,15 @@ def format_item_card_html(item, footer_hint=""):
 
     p_ico = platform_icon(item.get("platform", "pc"))
     c_ico = category_icon(item.get("category", "rp"))
+    files_list = get_item_files_list(item)
+    files_suffix = ""
+    if len(files_list) > 1 and "файл" not in size_val.lower():
+        files_suffix = f" · {plural_files(len(files_list))}"
+
     lines = [
         f"{ui_icon('pack')} <b>! {item['title']}</b>",
         f"{p_ico} <b>{plat_val}</b>  {c_ico} <b>{cat_val}</b>",
-        f"{ui_icon('size')} <b>Вес:</b> {size_val}",
+        f"{ui_icon('size')} <b>Вес:</b> {size_val}{files_suffix}",
         f"{ui_icon('rating')} <b>Рейтинг:</b> {rating_line}  {ui_icon('downloads')} <b>{dl_val}</b>",
     ]
     if item.get("description"):
@@ -1702,23 +1779,42 @@ def deliver_item_to_user_dm(target_chat_id, item_id):
     if missing:
         return False, "SUB_REQUIRED", all_statuses
 
-    if not item.get("doc_file_id"):
+    files_list = get_item_files_list(item)
+    if not files_list:
         return False, "У этой карточки отсутствует прикреплённый архив.", []
 
     try:
         if item.get("photo_file_id"):
-            bot.send_photo(target_chat_id, item["photo_file_id"])
+            send_item_media(target_chat_id, item["photo_file_id"], media_type=item.get("media_type", "photo"))
 
         caption = format_item_card_html(
             item,
             footer_hint=f"{ui_icon('rating')} Оцените файл от 1 до 5:",
         )
-        bot.send_document(
-            target_chat_id,
-            item["doc_file_id"],
-            caption=caption,
-            reply_markup=build_rating_keyboard(item_id),
-        )
+        if len(files_list) == 1:
+            bot.send_document(
+                target_chat_id,
+                files_list[0]["file_id"],
+                caption=caption,
+                reply_markup=build_rating_keyboard(item_id),
+            )
+        else:
+            total_f = len(files_list)
+            for idx, f_obj in enumerate(files_list, 1):
+                if idx < total_f:
+                    short_cap = (
+                        f"<blockquote>{ui_icon('pack')} <b>Файл {idx} из {total_f}:</b> "
+                        f"<code>{escape_html(f_obj.get('file_name') or 'pack.zip')}</code> "
+                        f"({escape_html(f_obj.get('file_size') or 'ZIP')})</blockquote>"
+                    )
+                    bot.send_document(target_chat_id, f_obj["file_id"], caption=short_cap)
+                else:
+                    bot.send_document(
+                        target_chat_id,
+                        f_obj["file_id"],
+                        caption=caption,
+                        reply_markup=build_rating_keyboard(item_id),
+                    )
 
         now_ts = int(time.time())
         conn = get_db()
@@ -1735,6 +1831,9 @@ def deliver_item_to_user_dm(target_chat_id, item_id):
         )
         conn.commit()
         conn.close()
+
+        # Засчитываем прохождение ОП (подписок) для кликовой ссылки
+        mark_click_link_op_passed(target_chat_id)
         return True, "Предмет выдан в ЛС!", []
     except Exception as e:
         err = str(e)
@@ -1918,7 +2017,7 @@ def create_click_link(code, title):
         return False, f"Ссылка с кодом <code>{escape_html(clean_code)}</code> уже существует."
 
     cur.execute(
-        "INSERT INTO click_links (code, title, clicks, unique_users, new_users, is_active, created_at) VALUES (?, ?, 0, 0, 0, 1, ?)",
+        "INSERT INTO click_links (code, title, clicks, unique_users, new_users, passed_op, is_active, created_at) VALUES (?, ?, 0, 0, 0, 0, 1, ?)",
         (clean_code, clean_title, int(time.time())),
     )
     conn.commit()
@@ -1940,12 +2039,12 @@ def record_click_link(code, user_id, is_new_user=False):
         return None
 
     now_ts = int(time.time())
-    cur.execute("SELECT 1 FROM click_link_events WHERE code = ? AND user_id = ?", (clean_code, int(user_id)))
-    already_clicked = cur.fetchone() is not None
+    cur.execute("SELECT id FROM click_link_events WHERE code = ? AND user_id = ?", (clean_code, int(user_id)))
+    ev_row = cur.fetchone()
 
-    if not already_clicked:
+    if ev_row is None:
         cur.execute(
-            "INSERT INTO click_link_events (code, user_id, is_new_user, clicked_at) VALUES (?, ?, ?, ?)",
+            "INSERT INTO click_link_events (code, user_id, is_new_user, passed_op, passed_op_at, clicked_at) VALUES (?, ?, ?, 0, 0, ?)",
             (clean_code, int(user_id), 1 if is_new_user else 0, now_ts),
         )
         cur.execute(
@@ -1953,6 +2052,10 @@ def record_click_link(code, user_id, is_new_user=False):
             (1 if is_new_user else 0, clean_code),
         )
     else:
+        cur.execute(
+            "UPDATE click_link_events SET clicked_at = ? WHERE id = ?",
+            (now_ts, ev_row["id"]),
+        )
         cur.execute(
             "UPDATE click_links SET clicks = clicks + 1 WHERE code = ?",
             (clean_code,),
@@ -1965,11 +2068,50 @@ def record_click_link(code, user_id, is_new_user=False):
     return updated
 
 
+def mark_click_link_op_passed(user_id):
+    """Отмечает, что пользователь, пришедший по кликовой ссылке, полностью прошёл ОП и получил файл."""
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT id, code, passed_op FROM click_link_events WHERE user_id = ? ORDER BY clicked_at DESC LIMIT 1",
+            (int(user_id),),
+        )
+        ev = cur.fetchone()
+        if ev and int(ev["passed_op"] or 0) == 0:
+            now_ts = int(time.time())
+            cur.execute(
+                "UPDATE click_link_events SET passed_op = 1, passed_op_at = ? WHERE id = ? AND passed_op = 0",
+                (now_ts, ev["id"]),
+            )
+            if cur.rowcount > 0:
+                cur.execute(
+                    "UPDATE click_links SET passed_op = passed_op + 1 WHERE code = ?",
+                    (ev["code"],),
+                )
+            conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
 def get_all_click_links():
     conn = get_db()
     cur = conn.cursor()
-    cur.execute("SELECT * FROM click_links ORDER BY clicks DESC, created_at DESC")
-    rows = [dict(r) for r in cur.fetchall()]
+    cur.execute("""
+        SELECT c.*,
+               COALESCE((SELECT COUNT(*) FROM click_link_events e WHERE e.code = c.code AND e.passed_op = 1), c.passed_op) AS passed_op_real
+        FROM click_links c
+        ORDER BY c.clicks DESC, c.created_at DESC
+    """)
+    rows = []
+    for r in cur.fetchall():
+        d = dict(r)
+        uniq = int(d.get("unique_users") or 0)
+        passed = int(d.get("passed_op_real") if d.get("passed_op_real") is not None else (d.get("passed_op") or 0))
+        d["passed_op"] = passed
+        d["without_op"] = max(0, uniq - passed)
+        rows.append(d)
     conn.close()
     return rows
 
@@ -1996,11 +2138,14 @@ def show_click_links_admin(chat_id, message_id=None):
     total_clicks = sum(int(x.get("clicks") or 0) for x in links)
     total_uniq = sum(int(x.get("unique_users") or 0) for x in links)
     total_new = sum(int(x.get("new_users") or 0) for x in links)
+    total_passed = sum(int(x.get("passed_op") or 0) for x in links)
+    total_without = sum(int(x.get("without_op") or 0) for x in links)
 
     lines = [
         f"<blockquote>{ui_icon('link')} <b>Кликовые ссылки и статистика переходов</b>",
-        f"{ui_icon('info')} <b>Всего ссылок:</b> {len(links)}",
-        f"{ui_icon('downloads')} <b>Всего кликов:</b> {total_clicks} · <b>Уник.:</b> {total_uniq} · <b>Новых:</b> {total_new}",
+        f"{ui_icon('info')} <b>Всего ссылок:</b> {len(links)} · <b>Кликов:</b> {total_clicks} (уник.: {total_uniq})",
+        f"{ui_icon('check')} <b>Прошли ОП (получили файл):</b> {total_passed}",
+        f"{ui_icon('lock')} <b>Просто зашли (без подписок):</b> {total_without} · <b>Новых:</b> {total_new}",
         "",
     ]
 
@@ -2019,11 +2164,14 @@ def show_click_links_admin(chat_id, message_id=None):
             clicks = int(item.get("clicks") or 0)
             uniq = int(item.get("unique_users") or 0)
             new_u = int(item.get("new_users") or 0)
+            passed_op = int(item.get("passed_op") or 0)
+            without_op = int(item.get("without_op") or 0)
             status_lbl = "Активна" if item.get("is_active") else "Пауза"
             url = escape_html(build_click_url(code))
             lines.append(
                 f"{ui_icon('pack')} <b>{title}</b> (<code>{escape_html(code)}</code>) — <i>{status_lbl}</i>\n"
-                f"   Кликов: <b>{clicks}</b> · Уник.: <b>{uniq}</b> · Новых: <b>{new_u}</b>\n"
+                f"   Переходов: <b>{clicks}</b> (уник.: <b>{uniq}</b> · новых: <b>{new_u}</b>)\n"
+                f"   {ui_icon('check')} Прошли ОП: <b>{passed_op}</b> · {ui_icon('lock')} Без подписок: <b>{without_op}</b>\n"
                 f"   <code>{url}</code>"
             )
             ikb.row(
@@ -2104,7 +2252,7 @@ def show_admin_panel(chat_id, user_id):
         f"{ui_icon('rp')} <b>Ресурспаков:</b> {rp_cnt}\n"
         f"{ui_icon('mod')} <b>Модов:</b> {mod_cnt}\n"
         f"{ui_icon('lock')} <b>Каналов в ОП:</b> {len(channels)}\n"
-        f"{ui_icon('link')} <b>Кликовых ссылок:</b> {len(get_all_click_links())} (кликов: {sum(int(x.get('clicks') or 0) for x in get_all_click_links())})\n"
+        f"{ui_icon('link')} <b>Кликовых ссылок:</b> {len(get_all_click_links())} (уник.: {sum(int(x.get('unique_users') or 0) for x in get_all_click_links())} · ОП: {sum(int(x.get('passed_op') or 0) for x in get_all_click_links())})\n"
         f"{ui_icon('support')} <b>Поддержка:</b> <code>{escape_html(sup_url)}</code></blockquote>"
     )
     send_tab_banner(chat_id, "admin", text, reply_markup=get_admin_panel_inline(), disable_web_page_preview=True)
@@ -2177,6 +2325,88 @@ def prompt_draft_categories(chat_id, user_id, message_id=None):
     bot.send_message(chat_id, text, reply_markup=kb)
 
 
+UPLOAD_STATUS_LOCK = threading.Lock()
+
+
+def build_upload_media_status_text_and_kb(draft):
+    has_media = bool(draft.get("photo_file_id"))
+    media_type = draft.get("media_type", "photo")
+    media_lbl = ("Видео ✓" if media_type == "video" else "Фото ✓") if has_media else "не загружено"
+    files = draft.get("files") or []
+    if not files and draft.get("doc_file_id"):
+        files = [{
+            "file_id": draft["doc_file_id"],
+            "file_name": draft.get("file_name") or "pack.zip",
+            "file_size": draft.get("file_size") or "ZIP",
+            "raw_size": int(draft.get("raw_size") or 0),
+        }]
+
+    lines = [
+        f"<blockquote>{ui_icon('pack')} <b>Загрузка медиа и файлов</b>",
+        f"{ui_icon('check') if has_media else ui_icon('lock')} <b>Превью (фото/видео):</b> {media_lbl}",
+        f"{ui_icon('downloads')} <b>Файлов прикреплено:</b> {len(files)}",
+    ]
+    if files:
+        for idx, f_obj in enumerate(files[:10], 1):
+            lines.append(f"   {idx}. <code>{escape_html(f_obj['file_name'])}</code> ({escape_html(f_obj['file_size'])})")
+        if len(files) > 10:
+            lines.append(f"   <i>... и ещё {len(files) - 10}</i>")
+    else:
+        lines.append("<i>Отправьте один или несколько файлов (документов).</i>")
+
+    if has_media and files:
+        lines.append("\n<i>Можете докинуть ещё файлы или нажать «Готово · Далее».</i></blockquote>")
+    elif not has_media:
+        lines.append("\n<i>Теперь отправьте фото или видео для превью.</i></blockquote>")
+    else:
+        lines.append("\n<i>Теперь отправьте один или несколько файлов.</i></blockquote>")
+
+    ikb = types.InlineKeyboardMarkup()
+    if has_media and files:
+        ikb.row(ik_btn(f"Готово · Далее ({plural_files(len(files))})", icon_key="check", style="success", callback_data="draft_media_done"))
+    if files:
+        ikb.row(ik_btn("Очистить файлы", callback_data="draft_clear_files"))
+    ikb.row(ik_btn("Отмена", style="danger", callback_data="adm_home"))
+    return "\n".join(lines), ikb
+
+
+def schedule_upload_status_update(chat_id, user_id):
+    with UPLOAD_STATUS_LOCK:
+        draft = upload_drafts.get(user_id)
+        if not draft:
+            return
+        ver = int(draft.get("_status_ver") or 0) + 1
+        draft["_status_ver"] = ver
+
+    def _worker():
+        time.sleep(0.65)
+        with UPLOAD_STATUS_LOCK:
+            cur_draft = upload_drafts.get(user_id)
+            if not cur_draft or admin_states.get(user_id) != "upload_media":
+                return
+            if int(cur_draft.get("_status_ver") or 0) != ver:
+                return
+            text, ikb = build_upload_media_status_text_and_kb(cur_draft)
+            status_msg_id = cur_draft.get("status_msg_id")
+
+        if status_msg_id:
+            try:
+                bot.edit_message_text(text, chat_id=chat_id, message_id=status_msg_id, reply_markup=ikb)
+                return
+            except Exception:
+                pass
+        try:
+            sent = bot.send_message(chat_id, text, reply_markup=ikb)
+            with UPLOAD_STATUS_LOCK:
+                cur_draft2 = upload_drafts.get(user_id)
+                if cur_draft2:
+                    cur_draft2["status_msg_id"] = sent.message_id
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
 def finalize_admin_upload_with_description(chat_id, user_id, description_html=""):
     draft = upload_drafts.pop(user_id, None)
     admin_states.pop(user_id, None)
@@ -2185,10 +2415,34 @@ def finalize_admin_upload_with_description(chat_id, user_id, description_html=""
 
     platform = draft.get("platform", "pc")
     category = draft["category"]
-    file_name = draft["file_name"]
-    file_size = draft["file_size"]
-    photo_id = draft["photo_file_id"]
-    doc_id = draft["doc_file_id"]
+    photo_id = draft.get("photo_file_id", "")
+    media_type = draft.get("media_type", "photo")
+    files = draft.get("files") or []
+    if not files and draft.get("doc_file_id"):
+        files = [{
+            "file_id": draft["doc_file_id"],
+            "file_name": draft.get("file_name") or "pack.zip",
+            "file_size": draft.get("file_size") or "ZIP",
+            "raw_size": int(draft.get("raw_size") or 0),
+        }]
+    if not files:
+        bot.send_message(chat_id, f"<blockquote>{ui_icon('lock')} Не прикреплено ни одного файла.</blockquote>")
+        return
+
+    first_file = files[0]
+    file_name = first_file["file_name"]
+    doc_id = first_file["file_id"]
+    total_raw_bytes = sum(int(f_obj.get("raw_size") or 0) for f_obj in files)
+    if len(files) == 1:
+        file_size = first_file["file_size"]
+    else:
+        base_sz = format_file_size(total_raw_bytes) if total_raw_bytes > 0 else first_file["file_size"]
+        file_size = f"{base_sz} ({plural_files(len(files))})"
+
+    extra_files_clean = [
+        {"file_id": f_obj["file_id"], "file_name": f_obj["file_name"], "file_size": f_obj["file_size"]}
+        for f_obj in files
+    ]
     author_name = draft.get("author_name") or "xtys"
     auto_title = escape_html(os.path.splitext(file_name)[0] or file_name)
 
@@ -2210,6 +2464,8 @@ def finalize_admin_upload_with_description(chat_id, user_id, description_html=""
         file_name=file_name,
         file_size=file_size,
         added_by=user_id,
+        media_type=media_type,
+        extra_files=json.dumps(extra_files_clean, ensure_ascii=False),
     )
 
     plat_label = platform_label(platform)
@@ -2232,18 +2488,25 @@ def finalize_admin_upload_with_description(chat_id, user_id, description_html=""
     )
 
     cats_line = f"\n{ui_icon('category')} <b>Теги:</b> {escape_html(tags_str)}" if category == "rp" and tags_str else ""
+    media_kind_lbl = "Видео" if media_type == "video" else "Фото"
     bot.send_message(
         chat_id,
-        f"<blockquote>{ui_icon('check')} <b>Файл добавлен в каталог</b>\n"
+        f"<blockquote>{ui_icon('check')} <b>Добавлено в каталог</b>\n"
         f"{ui_icon('pack')} <b>! {auto_title}</b>\n"
         f"{platform_icon(platform)} <b>Платформа:</b> {plat_label}\n"
         f"{category_icon(category)} <b>Категория:</b> {cat_label}\n"
-        f"{ui_icon('size')} <b>Вес:</b> {file_size}"
+        f"{ui_icon('info')} <b>Превью:</b> {media_kind_lbl} · <b>Файлов:</b> {len(files)}\n"
+        f"{ui_icon('size')} <b>Вес:</b> {escape_html(file_size)}"
         f"{cats_line}</blockquote>",
     )
 
-    bot.send_photo(chat_id, photo_id)
-    bot.send_document(chat_id, doc_id, reply_markup=ikb)
+    if photo_id:
+        send_item_media(chat_id, photo_id, media_type=media_type)
+    for idx, f_obj in enumerate(files, 1):
+        if idx < len(files):
+            bot.send_document(chat_id, f_obj["file_id"])
+        else:
+            bot.send_document(chat_id, f_obj["file_id"], reply_markup=ikb)
 
 
 # ==========================================
@@ -2283,7 +2546,13 @@ def send_item_preview_card(chat_id, item, viewer_user_id=0):
 
     if item.get("photo_file_id"):
         try:
-            bot.send_photo(chat_id, item["photo_file_id"], caption=caption, reply_markup=ikb)
+            send_item_media(
+                chat_id,
+                item["photo_file_id"],
+                media_type=item.get("media_type", "photo"),
+                caption=caption,
+                reply_markup=ikb,
+            )
             return
         except Exception:
             pass
@@ -2486,25 +2755,18 @@ def on_photo(message):
     state = admin_states.get(user_id)
 
     if state == "upload_media" and is_admin(user_id):
-        draft = upload_drafts.setdefault(user_id, {})
-        draft["photo_file_id"] = message.photo[-1].file_id
-        draft["author_name"] = message.from_user.username or message.from_user.first_name or "xtys"
-
-        if draft.get("doc_file_id"):
-            proceed_after_media_uploaded(message.chat.id, user_id)
-        else:
-            def remind_file():
-                time.sleep(1.1)
-                cur_draft = upload_drafts.get(user_id)
-                if cur_draft and cur_draft.get("photo_file_id") and not cur_draft.get("doc_file_id"):
-                    bot.send_message(message.chat.id, f"<blockquote>{ui_icon('check')} Скриншот получен. Теперь отправьте сам файл:</blockquote>")
-
-            threading.Thread(target=remind_file, daemon=True).start()
+        with UPLOAD_STATUS_LOCK:
+            draft = upload_drafts.setdefault(user_id, {})
+            draft["photo_file_id"] = message.photo[-1].file_id
+            draft["media_type"] = "photo"
+            draft["author_name"] = message.from_user.username or message.from_user.first_name or "xtys"
+        schedule_upload_status_update(message.chat.id, user_id)
         return
 
     if state == "broadcast_wait" and is_admin(user_id):
         broadcast_drafts[user_id] = {
             "photo_file_id": message.photo[-1].file_id,
+            "media_type": "photo",
             "text": message_to_html(message, is_caption=True),
         }
         ikb = types.InlineKeyboardMarkup()
@@ -2513,6 +2775,34 @@ def on_photo(message):
             ik_btn("Отмена", style="danger", callback_data="adm_home"),
         )
         bot.send_message(message.chat.id, "Запустить рассылку с этим фото?", reply_markup=ikb)
+
+
+@bot.message_handler(content_types=["video"])
+def on_video(message):
+    user_id = message.from_user.id
+    state = admin_states.get(user_id)
+
+    if state == "upload_media" and is_admin(user_id):
+        with UPLOAD_STATUS_LOCK:
+            draft = upload_drafts.setdefault(user_id, {})
+            draft["photo_file_id"] = message.video.file_id
+            draft["media_type"] = "video"
+            draft["author_name"] = message.from_user.username or message.from_user.first_name or "xtys"
+        schedule_upload_status_update(message.chat.id, user_id)
+        return
+
+    if state == "broadcast_wait" and is_admin(user_id):
+        broadcast_drafts[user_id] = {
+            "photo_file_id": message.video.file_id,
+            "media_type": "video",
+            "text": message_to_html(message, is_caption=True),
+        }
+        ikb = types.InlineKeyboardMarkup()
+        ikb.row(
+            ik_btn("Отправить", icon_key="broadcast", style="success", callback_data="adm_bc_send"),
+            ik_btn("Отмена", style="danger", callback_data="adm_home"),
+        )
+        bot.send_message(message.chat.id, "Запустить рассылку с этим видео?", reply_markup=ikb)
 
 
 @bot.message_handler(content_types=["document"])
@@ -2571,25 +2861,21 @@ def on_document(message):
 
     if state == "upload_media" and is_admin(user_id):
         doc = message.document
-        draft = upload_drafts.setdefault(user_id, {})
-        draft["doc_file_id"] = doc.file_id
-        draft["file_name"] = doc.file_name or "pack.zip"
-        draft["file_size"] = format_file_size(doc.file_size)
-        draft["author_name"] = message.from_user.username or message.from_user.first_name or "xtys"
-
-        if draft.get("photo_file_id"):
-            proceed_after_media_uploaded(message.chat.id, user_id)
-        else:
-            def remind_photo():
-                time.sleep(1.1)
-                cur_draft = upload_drafts.get(user_id)
-                if cur_draft and cur_draft.get("doc_file_id") and not cur_draft.get("photo_file_id"):
-                    bot.send_message(
-                        message.chat.id,
-                        f"<blockquote>{ui_icon('pack')} Архив <code>{escape_html(draft['file_name'])}</code> ({draft['file_size']}) получен. Теперь отправьте скриншот (фото):</blockquote>",
-                    )
-
-            threading.Thread(target=remind_photo, daemon=True).start()
+        with UPLOAD_STATUS_LOCK:
+            draft = upload_drafts.setdefault(user_id, {})
+            files = draft.setdefault("files", [])
+            if not any(x.get("file_id") == doc.file_id for x in files):
+                files.append({
+                    "file_id": doc.file_id,
+                    "file_name": doc.file_name or "pack.zip",
+                    "file_size": format_file_size(doc.file_size),
+                    "raw_size": int(doc.file_size or 0),
+                })
+            draft["doc_file_id"] = files[0]["file_id"]
+            draft["file_name"] = files[0]["file_name"]
+            draft["file_size"] = files[0]["file_size"]
+            draft["author_name"] = message.from_user.username or message.from_user.first_name or "xtys"
+        schedule_upload_status_update(message.chat.id, user_id)
 
 
 # ==========================================
@@ -2902,7 +3188,7 @@ def on_callback(call):
         cat = parts[2]
         bot.answer_callback_query(call.id)
         admin_states[user_id] = "upload_media"
-        upload_drafts[user_id] = {"platform": plat, "category": cat}
+        upload_drafts[user_id] = {"platform": plat, "category": cat, "files": [], "media_type": "photo", "photo_file_id": ""}
 
         plat_name = platform_label(plat)
         cat_name = category_label(cat, plat)
@@ -2912,9 +3198,44 @@ def on_callback(call):
         bot.send_message(
             call.message.chat.id,
             f"<blockquote>{category_icon(cat)} <b>Шаг 1 из {total_steps} — {plat_name} → {cat_name}</b>\n"
-            f"{ui_icon('pack')} Отправьте <b>Фото (скриншот) + Файл</b>:</blockquote>",
+            f"{ui_icon('pack')} Отправьте <b>Фото или Видео (превью)</b> и <b>1 или несколько файлов</b>.\n"
+            f"<i>Когда всё загрузите, нажмите кнопку «Готово · Далее».</i></blockquote>",
             reply_markup=ikb,
         )
+        return
+
+    if data == "draft_media_done":
+        draft = upload_drafts.get(user_id)
+        if not draft or admin_states.get(user_id) != "upload_media":
+            bot.answer_callback_query(call.id, "Черновик устарел")
+            return
+        if not draft.get("photo_file_id"):
+            bot.answer_callback_query(call.id, "Сначала отправьте фото или видео для превью!", show_alert=True)
+            return
+        files = draft.get("files") or []
+        if not files and not draft.get("doc_file_id"):
+            bot.answer_callback_query(call.id, "Сначала отправьте хотя бы один файл!", show_alert=True)
+            return
+        bot.answer_callback_query(call.id)
+        proceed_after_media_uploaded(call.message.chat.id, user_id)
+        return
+
+    if data == "draft_clear_files":
+        with UPLOAD_STATUS_LOCK:
+            draft = upload_drafts.get(user_id)
+            if not draft:
+                bot.answer_callback_query(call.id, "Черновик устарел")
+                return
+            draft["files"] = []
+            draft["doc_file_id"] = ""
+            draft["file_name"] = ""
+            draft["file_size"] = ""
+            text, ikb = build_upload_media_status_text_and_kb(draft)
+        bot.answer_callback_query(call.id, "Список файлов очищен")
+        try:
+            bot.edit_message_text(text, chat_id=call.message.chat.id, message_id=call.message.message_id, reply_markup=ikb)
+        except Exception:
+            pass
         return
 
     if data.startswith("draft_cat:"):
@@ -3140,7 +3461,7 @@ def on_callback(call):
         for uid in all_users:
             try:
                 if draft.get("photo_file_id"):
-                    bot.send_photo(uid, draft["photo_file_id"], caption=draft.get("text") or "")
+                    send_item_media(uid, draft["photo_file_id"], media_type=draft.get("media_type", "photo"), caption=draft.get("text") or "")
                 else:
                     bot.send_message(uid, draft.get("text") or "")
                 sent += 1
