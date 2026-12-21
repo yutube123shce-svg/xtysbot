@@ -1657,7 +1657,9 @@ def get_item_rating_stats(item_id):
 def get_required_channels(platform=None):
     conn = get_db()
     cur = conn.cursor()
-    if platform in ("mobile", "pc"):
+    if platform=="all":
+        cur.execute("SELECT * FROM required_channels WHERE platform='all' ORDER BY id ASC")
+    elif platform in ("mobile", "pc"):
         cur.execute("SELECT * FROM required_channels WHERE platform IN ('all', ?) ORDER BY id ASC", (platform,))
     else:
         cur.execute("SELECT * FROM required_channels ORDER BY id ASC")
@@ -1759,7 +1761,7 @@ def get_op_stats():
 
 def get_subscription_statuses(user_id, item_platform="pc", *, strict=False):
     channels = get_required_channels(item_platform)
-    if not channels or not user_id or is_admin(user_id):
+    if not channels or not user_id or (not strict and is_admin(user_id)):
         return [], []
 
     statuses = []
@@ -1775,6 +1777,7 @@ def get_subscription_statuses(user_id, item_platform="pc", *, strict=False):
             target_chat = int(target_chat)
 
         is_ok = False
+        failed = False
         try:
             member = bot.get_chat_member(target_chat, int(user_id))
             status = getattr(member, "status", "left")
@@ -1784,7 +1787,7 @@ def get_subscription_statuses(user_id, item_platform="pc", *, strict=False):
             elif status not in ("left", "kicked"):
                 is_ok = True
         except Exception:
-            pass
+            failed = True
 
         if not is_ok and not strict:
             if has_join_request(target_chat, user_id):
@@ -1798,6 +1801,7 @@ def get_subscription_statuses(user_id, item_platform="pc", *, strict=False):
                     pass
 
         ch_info = dict(ch)
+        ch_info["check_failed"] = failed and not is_ok
         ch_info["is_subscribed"] = is_ok
         statuses.append(ch_info)
         if not is_ok:
@@ -2333,7 +2337,7 @@ def deliver_item_to_user_dm(target_chat_id, item_id):
         p=price(db,item_id)
         if not allowed(member(db,target_chat_id),item_id,p):
             return False, "Платный файл. Выберите покупку или /premium.", []
-    all_statuses, missing = get_subscription_statuses(target_chat_id, item.get("platform", "pc"))
+    all_statuses, missing = get_subscription_statuses(target_chat_id, item.get("platform", "pc"), strict=(p==0))
     if missing:
         return False, "SUB_REQUIRED", all_statuses
 
@@ -3659,12 +3663,15 @@ button:active{transform:scale(.955)}button:disabled{opacity:.6;cursor:default}
           haptic('warn');
           dlBtn.disabled = false;
           dlBtn.querySelector('span').textContent = 'Проверить подписку и скачать';
+          const count=r.channels.filter(c=>c.is_subscribed).length;
           const chs = (r.channels || []).map(ch => `
             <div class="op-ch">
-              <span>${ch.is_subscribed ? '✓ ' : '⊘ '}${esc(ch.title)}</span>
+              <span>${ch.is_subscribed ? '✓ ' : '⊘ '}${esc(ch.title)}${ch.check_failed?' · проверка недоступна':''}</span>
               <button type="button" data-ch-url="${esc(ch.invite_url)}">${ch.is_subscribed ? 'Открыть' : 'Подписаться ↗'}</button>
             </div>`).join('');
-          opBox.innerHTML = `<div class="op-gate"><h4>Подпишитесь на каналы для скачивания:</h4>${chs}</div>`;
+          opBox.innerHTML = `<div class="op-gate"><h4>Обязательная подписка · ${count} из ${r.channels.length}</h4><p class="hint">Вступите в каналы и вернитесь сюда для проверки.</p>${chs}<button type="button" class="marketBtn" id="retrySub">Проверить и скачать</button></div>`;
+          el('retrySub').onclick=()=>dlBtn.click();
+          opBox.scrollIntoView({block:'nearest',behavior:'smooth'});
           opBox.querySelectorAll('[data-ch-url]').forEach(b => {
             b.onclick = () => openLink(b.getAttribute('data-ch-url'));
           });
@@ -4168,11 +4175,10 @@ _CARD_LOCK=threading.Lock()
 
 def catalogue_buttons(url):
     kb=types.InlineKeyboardMarkup()
-    kb.row(types.InlineKeyboardButton("Каталоги",callback_data="mx:list:0:0:0"))
     if url:
         kb.row(types.InlineKeyboardButton("Открыть Mini App", web_app=types.WebAppInfo(url)))
-    kb.row(types.InlineKeyboardButton("Компьютер",callback_data="pick_plat:pc"),
-           types.InlineKeyboardButton("Телефон",callback_data="pick_plat:mobile"))
+    elif BOT_USERNAME:
+        kb.row(types.InlineKeyboardButton("Открыть Mini App",url=f"https://t.me/{BOT_USERNAME}?start=open"))
     return kb
 
 def update_cards(url):
@@ -4187,7 +4193,7 @@ def update_cards(url):
 
 def send_miniapp_card(chat_id):
     url=get_miniapp_url() if int(chat_id)>0 else ""
-    msg=bot.send_message(chat_id,"<b>XTYS · Каталог Minecraft</b>\nВыберите платформу для просмотра файлов прямо в чате.",reply_markup=catalogue_buttons(url))
+    msg=bot.send_message(chat_id,"<b>XTYS · Каталог Minecraft</b>",reply_markup=catalogue_buttons(url))
     if not url and int(chat_id)>0 and getattr(msg,"message_id",0):
         with _CARD_LOCK:
             if len(_PENDING_CARDS)>=1000:_PENDING_CARDS.pop(next(iter(_PENDING_CARDS)))
@@ -4366,7 +4372,8 @@ def send_subscription_gate_dm(chat_id, channels_status, item_id, message_id=None
             status_lines.append(f"{ui_icon('check')} <b>{escape_html(ch['title'])}</b> — <i>Подписан</i>")
             ikb.add(ik_btn(f"✓ {ch['title']} (Подписан)", style="success", url=ch["invite_url"]))
         else:
-            status_lines.append(f"{ui_icon('lock')} <b>{escape_html(ch['title'])}</b> — <i>Не подписан</i>")
+            reason = 'Проверка недоступна, попробуйте позже' if ch.get('check_failed') else 'Нет подтверждённой подписки'
+            status_lines.append(f"{ui_icon('lock')} <b>{escape_html(ch['title'])}</b> — <i>{reason}</i>")
             ikb.add(ik_btn(f"Подписаться: {ch['title']}", icon_key="link", style="primary", url=ch["invite_url"]))
 
     ikb.add(ik_btn(f"Проверить подписку ({done_cnt}/{total_cnt})", icon_key="check", style="success", callback_data=f"chk_sub:{item_id}"))
@@ -4381,8 +4388,8 @@ def send_subscription_gate_dm(chat_id, channels_status, item_id, message_id=None
         try:
             bot.edit_message_text(gate_text, chat_id=chat_id, message_id=message_id, reply_markup=ikb)
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            if "message is not modified" in str(exc).lower():return
     bot.send_message(chat_id, gate_text, reply_markup=ikb)
 
 
@@ -5694,25 +5701,25 @@ def rp_access(uid,s,mid=None):
     kb=types.InlineKeyboardMarkup()
     def button(title,icon,action):
         return ik_btn(title,icon_key=icon,callback_data='rpc:'+s['key']+':'+action)
-    if s['mobile'] is None:
+    platform='all' if s['mobile'] is None else ('mobile' if s['mobile'] else 'pc')
+    statuses,missing=get_subscription_statuses(uid,platform,strict=True)
+    if rp_current(uid) is not s:return False
+    if missing:
+        text='<b>Поменять версию пака</b>\n\nПодпишитесь на каналы и нажмите «Проверить подписку». Заявка без вступления не засчитывается.'
+        if s['doc']:text+='\nПак сохранён на время этой сессии.'
+        if any(c.get('check_failed') for c in missing):text+='\nЧасть каналов проверить не удалось. Попробуйте позже или сообщите администратору.'
+        for channel in missing:
+            kb.row(ik_btn(channel['title'][:60],icon_key='link',url=channel['invite_url']))
+        kb.row(button(f"Проверить подписку ({len(statuses)-len(missing)}/{len(statuses)})",'check','check'))
+        if platform!='all' and (not s['doc'] or s['doc'].file_name.lower().endswith('.zip')):
+            kb.row(button('Другая платформа','left','platform'))
+    elif platform=='all':
         text='<b>Поменять версию пака</b>\n\nВыбери платформу своего ресурспака.'
         kb.row(button('Телефон · Bedrock','phone','bed'))
         kb.row(button('Компьютер · Java','pc','java'))
     else:
-        platform='mobile' if s['mobile'] else 'pc'
-        statuses,missing=get_subscription_statuses(uid,platform,strict=True)
-        if rp_current(uid) is not s: return False
-        if not missing:
-            if statuses: record_op_pass(uid,platform)
-            return True
-        text=('<b>'+platform_label(platform)+'</b>\n\nЧтобы поменять версию пака, подпишись на каналы ниже и нажми «Проверить подписку».'
-              +'\n\nПодтверждено каналов: '+str(len(statuses)-len(missing))+' из '+str(len(statuses)))
-        if s['doc']: text+='\nПак сохранён на время этой сессии.'
-        for channel in missing:
-            kb.row(ik_btn(channel['title'][:60],icon_key='link',url=channel['invite_url']))
-        kb.row(button('Проверить подписку','check','check'))
-        if not s['doc'] or s['doc'].file_name.lower().endswith('.zip'):
-            kb.row(button('Другая платформа','left','platform'))
+        if statuses:record_op_pass(uid,platform)
+        return True
     kb.row(button('Закрыть','close','x'))
     rp_display(uid,text,kb,mid)
     return False
@@ -6713,56 +6720,18 @@ def on_callback(call):
                 pass
         return
 
-    if data.startswith("chk_sub:"):
-        item_id = int(data.split(":", 1)[1])
-        item = get_item_by_id(item_id)
-        if not item:
-            bot.answer_callback_query(call.id, "Файл не найден", show_alert=True)
-            return
-        all_statuses, missing = get_subscription_statuses(call.message.chat.id, item.get("platform", "pc"))
-        if missing:
-            done_cnt = len(all_statuses) - len(missing)
-            bot.answer_callback_query(
-                call.id,
-                f"Подписано: {done_cnt} из {len(all_statuses)}. Подпишитесь на оставшиеся каналы!",
-                show_alert=True,
-            )
-            send_subscription_gate_dm(
-                call.message.chat.id,
-                all_statuses,
-                item_id,
-                message_id=call.message.message_id,
-            )
-            return
-        if all_statuses:
-            record_op_pass(call.message.chat.id, item.get("platform", "pc"))
-        bot.answer_callback_query(call.id, "✓ Все подписки подтверждены! Выдаю файл...")
-        try:
-            bot.edit_message_text(
-                f"<blockquote>{ui_icon('check')} <b>Все подписки подтверждены!</b>\n"
-                f"{ui_icon('downloads')} Отправляю файл в чат...</blockquote>",
-                chat_id=call.message.chat.id,
-                message_id=call.message.message_id,
-            )
-        except Exception:
-            pass
-        ok, msg, all_statuses = deliver_item_to_user_dm(call.message.chat.id, item_id)
+    if data.startswith(("get_item:","chk_sub:")):
+        retry=data.startswith("chk_sub:")
+        item_id=int(data.split(":",1)[1])
+        bot.answer_callback_query(call.id,"Проверяю доступ…")
+        ok,msg,statuses=deliver_item_to_user_dm(user_id,item_id)
+        if not ok and msg=="SUB_REQUIRED":
+            return send_subscription_gate_dm(user_id,statuses,item_id,message_id=call.message.message_id if retry else None)
         if not ok:
-            if msg == "SUB_REQUIRED":
-                send_subscription_gate_dm(call.message.chat.id, all_statuses, item_id)
-            else:
-                bot.send_message(call.message.chat.id, f"<blockquote>{ui_icon('lock')} {escape_html(msg)}</blockquote>")
-        return
-
-    if data.startswith("get_item:"):
-        item_id = int(data.split(":", 1)[1])
-        bot.answer_callback_query(call.id, "Выдаю из сундука...")
-        ok, msg, missing = deliver_item_to_user_dm(call.message.chat.id, item_id)
-        if not ok:
-            if msg == "SUB_REQUIRED":
-                send_subscription_gate_dm(call.message.chat.id, missing, item_id)
-            else:
-                bot.send_message(call.message.chat.id, f"<blockquote>{ui_icon('lock')} {escape_html(msg)}</blockquote>")
+            return bot.send_message(user_id,escape_html(msg))
+        if retry:
+            try:bot.edit_message_text("✓ Подписка подтверждена. Файл отправлен.",chat_id=user_id,message_id=call.message.message_id)
+            except Exception:pass
         return
 
     if data.startswith("copy_link:"):
@@ -7173,7 +7142,7 @@ def on_callback(call):
         bot.answer_callback_query(call.id)
         channels = get_required_channels()
         ikb = types.InlineKeyboardMarkup()
-        lines = [f"{ui_icon('lock')} <b>Обязательная подписка (ОП)</b>"]
+        lines = [f"{ui_icon('lock')} <b>Обязательная подписка (ОП)</b>", "Добавьте бота администратором в каждый канал. Для FREE и смены версии проверяется вступление, в том числе у администраторов бота."]
 
         if not channels:
             lines.append("<i>Каналы не добавлены.</i>")
