@@ -65,7 +65,7 @@ except Exception:
 #   НАСТРОЙКИ БОТА И MINI APP
 # ==========================================
 from pathlib import Path
-BOT_TOKEN = os.getenv("BOT_TOKEN","").strip()
+BOT_TOKEN = os.getenv("BOT_TOKEN","").strip() or '9125026974:AAFaBao8c61dRJAO8EF8MDJsYQr_VqEfxBo'
 if not BOT_TOKEN: raise SystemExit("Добавьте BOT_TOKEN в переменные BotHost.")
 UPLOAD_LOCK = threading.Lock()
 OWNER_CODE = ""
