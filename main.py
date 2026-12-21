@@ -1276,6 +1276,92 @@ def start_db_maintenance_worker():
     threading.Thread(target=_worker, daemon=True).start()
 
 
+def _clean_input_str(val):
+    s = str(val or "")
+    for ch in ("\u200b", "\u200c", "\u200d", "\ufeff", "\u2060"):
+        s = s.replace(ch, "")
+    s = s.replace("\u00a0", " ")
+    return s.strip()
+
+
+def normalize_chat_id_str(raw_ref):
+    s = _clean_input_str(raw_ref)
+    if not s:
+        return ""
+    s_no_proto = re.sub(r"^https?://", "", s, flags=re.I)
+    m_c = re.match(r"^(?:t\.me|telegram\.me|telegram\.dog)/c/(\d+)(?:/\d+)?", s_no_proto, flags=re.I)
+    if m_c:
+        return "-100" + m_c.group(1)
+    m_tg = re.match(r"^tg://resolve\?domain=([A-Za-z0-9_]+)", s, flags=re.I)
+    if m_tg:
+        return "@" + m_tg.group(1).lower()
+    s_dom = re.sub(r"^(?:t\.me|telegram\.me|telegram\.dog)/", "", s_no_proto, flags=re.I)
+    s_dom = s_dom.split("#", 1)[0].split("?", 1)[0].strip("/")
+    if s_dom.lower().startswith("s/"):
+        s_dom = s_dom[2:].strip("/")
+    if re.fullmatch(r"-100\d{6,}", s):
+        return s
+    if re.fullmatch(r"-\d{6,}", s):
+        return s
+    if re.fullmatch(r"100\d{8,}", s):
+        return "-" + s
+    if s_dom.startswith("+") or s_dom.lower().startswith("joinchat/"):
+        return ""
+    if s.startswith("@"):
+        uname = s[1:].split("/", 1)[0].split("?", 1)[0].strip()
+        return "@" + uname.lower() if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", uname) else ""
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}(?:/\d+)?", s_dom):
+        uname = s_dom.split("/", 1)[0]
+        return "@" + uname.lower()
+    return s
+
+
+def normalize_invite_url(url):
+    s = _clean_input_str(url)
+    if not s:
+        return ""
+    m_tg_j = re.match(r"^tg://join\?invite=([A-Za-z0-9_-]+)", s, flags=re.I)
+    if m_tg_j:
+        return "t.me/+" + m_tg_j.group(1)
+    m_tg_d = re.match(r"^tg://resolve\?domain=([A-Za-z0-9_]+)", s, flags=re.I)
+    if m_tg_d:
+        return "t.me/" + m_tg_d.group(1)
+    s = re.sub(r"^https?://", "", s, flags=re.I)
+    s = re.sub(r"^(?:telegram\.me|telegram\.dog|t\.me)/", "t.me/", s, flags=re.I)
+    s = s.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+    m_s = re.match(r"^t\.me/s/([A-Za-z0-9_]+)(?:/\d+)?$", s, flags=re.I)
+    if m_s:
+        s = "t.me/" + m_s.group(1)
+    m_p = re.match(r"^t\.me/([A-Za-z0-9_]+)/\d+$", s, flags=re.I)
+    if m_p and m_p.group(1).lower() not in ("c", "joinchat"):
+        s = "t.me/" + m_p.group(1)
+    return s
+
+
+def format_invite_url_full(raw_url):
+    s = _clean_input_str(raw_url)
+    if not s:
+        return ""
+    if s.startswith(("https://", "http://", "tg://")):
+        return s
+    norm = normalize_invite_url(s)
+    if norm.startswith("t.me/"):
+        return "https://" + norm
+    return s
+
+
+def is_valid_tg_button_url(url):
+    s = _clean_input_str(url)
+    return s.startswith(("https://", "http://", "tg://")) and len(s) >= 10
+
+
+def _channel_link_match_key(url):
+    norm = normalize_invite_url(url)
+    if not norm or norm.endswith("...") or norm.endswith("…"):
+        return ""
+    return norm if len(norm) >= 8 else ""
+
+
 def init_db():
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
     conn = get_db()
@@ -1370,6 +1456,39 @@ def init_db():
     ch_cols = [r["name"] for r in cur.fetchall()]
     if "platform" not in ch_cols:
         cur.execute("ALTER TABLE required_channels ADD COLUMN platform TEXT DEFAULT 'all'")
+    if "username" not in ch_cols:
+        cur.execute("ALTER TABLE required_channels ADD COLUMN username TEXT DEFAULT ''")
+    if "is_request" not in ch_cols:
+        cur.execute("ALTER TABLE required_channels ADD COLUMN is_request INTEGER DEFAULT 0")
+    if "joins_count" not in ch_cols:
+        cur.execute("ALTER TABLE required_channels ADD COLUMN joins_count INTEGER DEFAULT 0")
+
+    try:
+        cur.execute("SELECT id, platform, chat_id, username, joins_count FROM required_channels ORDER BY id ASC")
+        seen_rc = {}
+        dup_rc_ids = []
+        for rc in cur.fetchall():
+            rc_plat = rc["platform"] if rc["platform"] in ("mobile", "pc", "all") else "all"
+            raw_cid = str(rc["chat_id"] or "").strip()
+            rc_cid = normalize_chat_id_str(raw_cid) or raw_cid
+            rc_uname = str(rc["username"] or "").strip().lstrip("@").lower()
+            if not rc_uname and rc_cid.startswith("@"):
+                rc_uname = rc_cid[1:].lower()
+            if rc_cid != raw_cid or rc_uname != str(rc["username"] or "") or rc_plat != rc["platform"]:
+                cur.execute(
+                    "UPDATE required_channels SET platform = ?, chat_id = ?, username = ? WHERE id = ?",
+                    (rc_plat, rc_cid, rc_uname, rc["id"]),
+                )
+            rc_key = (rc_plat, rc_cid)
+            if rc_key in seen_rc:
+                dup_rc_ids.append(rc["id"])
+            else:
+                seen_rc[rc_key] = rc["id"]
+        for d_id in dup_rc_ids:
+            cur.execute("DELETE FROM required_channels WHERE id = ?", (d_id,))
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_req_ch_plat_chat ON required_channels(platform, chat_id)")
+    except Exception as _rc_err:
+        print(f"[DB] Ошибка нормализации required_channels: {_rc_err}")
 
     cur.execute("PRAGMA table_info(items)")
     item_cols2 = [r["name"] for r in cur.fetchall()]
@@ -1424,10 +1543,19 @@ def init_db():
             chat_id TEXT NOT NULL,
             user_id INTEGER NOT NULL,
             username TEXT DEFAULT '',
+            invite_url TEXT DEFAULT '',
+            status TEXT DEFAULT 'pending',
             created_at INTEGER DEFAULT 0,
             PRIMARY KEY (chat_id, user_id)
         )
     """)
+    cur.execute("PRAGMA table_info(join_requests)")
+    jr_cols = [r["name"] for r in cur.fetchall()]
+    if "invite_url" not in jr_cols:
+        cur.execute("ALTER TABLE join_requests ADD COLUMN invite_url TEXT DEFAULT ''")
+    if "status" not in jr_cols:
+        cur.execute("ALTER TABLE join_requests ADD COLUMN status TEXT DEFAULT 'pending'")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_join_req_user_chat ON join_requests(user_id, chat_id)")
 
     cur.execute("""
         CREATE TABLE IF NOT EXISTS click_links (
@@ -1475,6 +1603,37 @@ def init_db():
             PRIMARY KEY (user_id, platform)
         )
     """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS op_channel_passes (
+            chat_id TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            source TEXT DEFAULT 'member',
+            via_gate INTEGER DEFAULT 0,
+            passed_at INTEGER DEFAULT 0,
+            PRIMARY KEY (chat_id, user_id)
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS op_gate_seen (
+            chat_id TEXT NOT NULL,
+            user_id INTEGER NOT NULL,
+            first_seen_at INTEGER DEFAULT 0,
+            PRIMARY KEY (chat_id, user_id)
+        )
+    """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_op_ch_passes_user ON op_channel_passes(user_id)")
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_op_ch_passes_chat ON op_channel_passes(chat_id, source, via_gate)")
+    try:
+        cur.execute("""
+            UPDATE required_channels
+            SET joins_count = COALESCE((
+                SELECT COUNT(*) FROM op_channel_passes p WHERE p.chat_id = required_channels.chat_id
+            ), 0)
+        """)
+    except Exception:
+        pass
 
     shop_schema(cur)
     cur.execute("CREATE INDEX IF NOT EXISTS idx_rating_item_stars ON ratings(item_id, stars)")
@@ -1655,71 +1814,264 @@ def get_item_rating_stats(item_id):
 #   ОБЯЗАТЕЛЬНАЯ ПОДПИСКА ПО РАЗДЕЛАМ
 # ==========================================
 def get_required_channels(platform=None):
-    conn = get_db()
-    cur = conn.cursor()
-    if platform=="all":
-        cur.execute("SELECT * FROM required_channels WHERE platform='all' ORDER BY id ASC")
-    elif platform in ("mobile", "pc"):
-        cur.execute("SELECT * FROM required_channels WHERE platform IN ('all', ?) ORDER BY id ASC", (platform,))
-    else:
-        cur.execute("SELECT * FROM required_channels ORDER BY id ASC")
-    rows = [dict(r) for r in cur]
-    conn.close()
-    return rows
+    with closing(get_db()) as conn:
+        cur = conn.cursor()
+        if platform == "all":
+            cur.execute("SELECT * FROM required_channels WHERE platform='all' ORDER BY id ASC")
+        elif platform in ("mobile", "pc"):
+            cur.execute("SELECT * FROM required_channels WHERE platform IN ('all', ?) ORDER BY id ASC", (platform,))
+        else:
+            cur.execute("SELECT * FROM required_channels ORDER BY id ASC")
+        return [dict(r) for r in cur.fetchall()]
 
 
-def add_required_channel(platform, chat_id, title, invite_url):
+def _migrate_channel_stats_id(cur, old_cid, new_cid):
+    old_cid = str(old_cid or "").strip()
+    new_cid = str(new_cid or "").strip()
+    if not old_cid or not new_cid or old_cid == new_cid:
+        return
+    try:
+        cur.execute("""
+            INSERT OR IGNORE INTO op_channel_passes (chat_id, user_id, source, via_gate, passed_at)
+            SELECT ?, user_id, source, via_gate, passed_at FROM op_channel_passes WHERE chat_id = ?
+        """, (new_cid, old_cid))
+        cur.execute("DELETE FROM op_channel_passes WHERE chat_id = ?", (old_cid,))
+        cur.execute("""
+            INSERT OR IGNORE INTO op_gate_seen (chat_id, user_id, first_seen_at)
+            SELECT ?, user_id, first_seen_at FROM op_gate_seen WHERE chat_id = ?
+        """, (new_cid, old_cid))
+        cur.execute("DELETE FROM op_gate_seen WHERE chat_id = ?", (old_cid,))
+        cur.execute("""
+            INSERT OR IGNORE INTO join_requests (chat_id, user_id, username, invite_url, status, created_at)
+            SELECT ?, user_id, username, invite_url, status, created_at FROM join_requests WHERE chat_id = ?
+        """, (new_cid, old_cid))
+        cur.execute("DELETE FROM join_requests WHERE chat_id = ?", (old_cid,))
+    except Exception as _mig_e:
+        print(f"[OP_MIG] Ошибка переноса статистики {old_cid}->{new_cid}: {_mig_e}")
+
+
+def add_required_channel(platform, chat_id, title, invite_url, username="", is_request=None):
     plat = platform if platform in ("mobile", "pc", "all") else "all"
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("DELETE FROM required_channels WHERE platform = ? AND chat_id = ?", (plat, str(chat_id).strip()))
-    cur.execute("""
-        INSERT INTO required_channels (platform, chat_id, title, invite_url, created_at)
-        VALUES (?, ?, ?, ?, ?)
-    """, (plat, str(chat_id).strip(), title.strip(), invite_url.strip(), int(time.time())))
-    conn.commit()
-    conn.close()
+    raw_cid = _clean_input_str(chat_id)
+    canon_cid = normalize_chat_id_str(raw_cid) or raw_cid
+    clean_title = _clean_input_str(title) or canon_cid
+    clean_url = format_invite_url_full(invite_url)
+    clean_uname = _clean_input_str(username).lstrip("@").lower()
+    if not clean_uname and canon_cid.startswith("@"):
+        clean_uname = canon_cid[1:].lower()
+    now_ts = int(time.time())
+
+    with closing(get_db()) as conn:
+        cur = conn.cursor()
+        if clean_uname:
+            cur.execute("""
+                SELECT id, chat_id, is_request, joins_count FROM required_channels
+                WHERE platform = ? AND (chat_id = ? OR (username != '' AND lower(username) = ?))
+                ORDER BY id ASC
+            """, (plat, canon_cid, clean_uname))
+        else:
+            cur.execute("""
+                SELECT id, chat_id, is_request, joins_count FROM required_channels
+                WHERE platform = ? AND chat_id = ?
+                ORDER BY id ASC
+            """, (plat, canon_cid))
+        existing_rows = [dict(r) for r in cur.fetchall()]
+
+        if existing_rows:
+            keep = existing_rows[0]
+            keep_id = int(keep["id"])
+            for ex in existing_rows:
+                if ex["chat_id"] != canon_cid:
+                    _migrate_channel_stats_id(cur, ex["chat_id"], canon_cid)
+            for ex in existing_rows[1:]:
+                cur.execute("DELETE FROM required_channels WHERE id = ?", (int(ex["id"]),))
+            new_is_req = int(bool(is_request)) if is_request is not None else int(keep.get("is_request") or 0)
+            cur.execute("""
+                UPDATE required_channels
+                SET chat_id = ?, title = ?, invite_url = ?, username = ?, is_request = ?
+                WHERE id = ?
+            """, (canon_cid, clean_title, clean_url, clean_uname, new_is_req, keep_id))
+            cur.execute("""
+                UPDATE required_channels
+                SET joins_count = COALESCE((SELECT COUNT(*) FROM op_channel_passes p WHERE p.chat_id = ?), 0)
+                WHERE id = ?
+            """, (canon_cid, keep_id))
+            updated = True
+        else:
+            new_is_req = int(bool(is_request)) if is_request is not None else 0
+            cur.execute("""
+                INSERT INTO required_channels (platform, chat_id, title, invite_url, username, is_request, joins_count, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            """, (plat, canon_cid, clean_title, clean_url, clean_uname, new_is_req, now_ts))
+            cur.execute("""
+                UPDATE required_channels
+                SET joins_count = COALESCE((SELECT COUNT(*) FROM op_channel_passes p WHERE p.chat_id = ?), 0)
+                WHERE chat_id = ? AND platform = ?
+            """, (canon_cid, canon_cid, plat))
+            updated = False
+        conn.commit()
+    return updated, canon_cid
+
+
+def toggle_required_channel_mode(row_id):
+    with closing(get_db()) as conn:
+        cur = conn.cursor()
+        cur.execute("SELECT id, chat_id, title, is_request FROM required_channels WHERE id = ?", (int(row_id),))
+        row = cur.fetchone()
+        if not row:
+            return None
+        new_mode = 0 if int(row["is_request"] or 0) else 1
+        cur.execute("UPDATE required_channels SET is_request = ? WHERE id = ?", (new_mode, int(row_id)))
+        conn.commit()
+        return {"id": int(row["id"]), "chat_id": row["chat_id"], "title": row["title"], "is_request": new_mode}
 
 
 def remove_required_channel(row_id):
-    conn = get_db()
-    conn.execute("DELETE FROM required_channels WHERE id = ?", (int(row_id),))
-    conn.commit()
-    conn.close()
-
-
-def record_join_request(chat_id, user_id, username=""):
-    try:
-        cid = str(chat_id).strip()
-        uid = int(user_id)
-        uname = str(username or "").strip().lstrip("@").lower()
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("""
-            INSERT OR REPLACE INTO join_requests (chat_id, user_id, username, created_at)
-            VALUES (?, ?, ?, ?)
-        """, (cid, uid, uname, int(time.time())))
+    with closing(get_db()) as conn:
+        cur = conn.execute("DELETE FROM required_channels WHERE id = ?", (int(row_id),))
         conn.commit()
-        conn.close()
+        return cur.rowcount > 0
+
+
+def record_join_request(chat_id, user_id, username="", invite_url=""):
+    try:
+        cid = normalize_chat_id_str(chat_id) or str(chat_id).strip()
+        uid = int(user_id)
+        uname = _clean_input_str(username).lstrip("@").lower()
+        inv_norm = _channel_link_match_key(invite_url)
+        now_ts = int(time.time())
+        with closing(get_db()) as conn:
+            cur = conn.cursor()
+            cur.execute("""
+                INSERT INTO join_requests (chat_id, user_id, username, invite_url, status, created_at)
+                VALUES (?, ?, ?, ?, 'pending', ?)
+                ON CONFLICT(chat_id, user_id) DO UPDATE SET
+                    username = CASE WHEN excluded.username != '' THEN excluded.username ELSE join_requests.username END,
+                    invite_url = CASE WHEN excluded.invite_url != '' THEN excluded.invite_url ELSE join_requests.invite_url END,
+                    status = 'pending',
+                    created_at = excluded.created_at
+            """, (cid, uid, uname, inv_norm, now_ts))
+            if uname:
+                cur.execute(
+                    "UPDATE required_channels SET is_request = 1 WHERE chat_id = ? OR (username != '' AND lower(username) = ?)",
+                    (cid, uname),
+                )
+            else:
+                cur.execute("UPDATE required_channels SET is_request = 1 WHERE chat_id = ?", (cid,))
+            conn.commit()
+        print(f"[JOIN_REQ] chat={cid} user={uid} uname={uname or '-'} link={inv_norm or '-'}", flush=True)
     except Exception as e:
-        print(f"[JOIN_REQ] Ошибка сохранения заявки: {e}")
+        print(f"[JOIN_REQ] Ошибка сохранения заявки: {e}", flush=True)
 
 
-def has_join_request(target_chat, user_id):
+def update_join_request_status(chat_id, user_id, status="approved"):
+    try:
+        cid = normalize_chat_id_str(chat_id) or str(chat_id).strip()
+        uid = int(user_id)
+        with closing(get_db()) as conn:
+            conn.execute(
+                "UPDATE join_requests SET status = ? WHERE chat_id = ? AND user_id = ?",
+                (str(status), cid, uid),
+            )
+            conn.commit()
+    except Exception as e:
+        print(f"[JOIN_REQ] Ошибка обновления статуса заявки: {e}")
+
+
+def delete_join_request(chat_id, user_id):
+    try:
+        cid = normalize_chat_id_str(chat_id) or str(chat_id).strip()
+        uid = int(user_id)
+        with closing(get_db()) as conn:
+            conn.execute(
+                "DELETE FROM join_requests WHERE chat_id = ? AND user_id = ?",
+                (cid, uid),
+            )
+            conn.commit()
+    except Exception as e:
+        print(f"[JOIN_REQ] Ошибка удаления заявки: {e}")
+
+
+def has_join_request(target_chat, user_id, username="", invite_url=""):
     try:
         uid = int(user_id)
-        raw_ref = str(target_chat).strip()
-        clean_uname = raw_ref.lstrip("@").lower()
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("""
-            SELECT 1 FROM join_requests
-            WHERE user_id = ? AND (chat_id = ? OR (username != '' AND username = ?))
-            LIMIT 1
-        """, (uid, raw_ref, clean_uname))
-        row = cur.fetchone()
-        conn.close()
-        return row is not None
+        raw_ref = _clean_input_str(target_chat)
+        canon_ref = normalize_chat_id_str(raw_ref) or raw_ref
+        clean_uname = _clean_input_str(username).lstrip("@").lower()
+        if not clean_uname and canon_ref.startswith("@"):
+            clean_uname = canon_ref[1:].lower()
+        inv_key = _channel_link_match_key(invite_url)
+
+        conds = ["chat_id = ?"]
+        params = [uid, canon_ref]
+        if raw_ref and raw_ref != canon_ref:
+            conds.append("chat_id = ?")
+            params.append(raw_ref)
+        if clean_uname:
+            conds.append("(username != '' AND lower(username) = ?)")
+            params.append(clean_uname)
+        if inv_key:
+            conds.append("(invite_url != '' AND invite_url = ?)")
+            params.append(inv_key)
+
+        sql = (
+            "SELECT 1 FROM join_requests "
+            "WHERE user_id = ? AND COALESCE(status, 'pending') IN ('pending', 'approved') "
+            "AND (" + " OR ".join(conds) + ") LIMIT 1"
+        )
+        with closing(get_db()) as conn:
+            row = conn.execute(sql, params).fetchone()
+            return row is not None
+    except Exception:
+        return False
+
+
+def record_op_gate_seen(chat_id, user_id):
+    if not chat_id or not user_id or is_admin(user_id):
+        return
+    try:
+        cid = normalize_chat_id_str(chat_id) or str(chat_id).strip()
+        with closing(get_db()) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO op_gate_seen (chat_id, user_id, first_seen_at) VALUES (?, ?, ?)",
+                (cid, int(user_id), int(time.time())),
+            )
+            conn.commit()
+    except Exception:
+        pass
+
+
+def record_op_channel_pass(chat_id, user_id, source="member"):
+    """Фиксирует уникальное прохождение конкретного канала ОП (вступил или подал заявку)."""
+    if not chat_id or not user_id or is_admin(user_id):
+        return False
+    src = "request" if source == "request" else "member"
+    cid = normalize_chat_id_str(chat_id) or str(chat_id).strip()
+    uid = int(user_id)
+    now_ts = int(time.time())
+    try:
+        with closing(get_db()) as conn:
+            cur = conn.cursor()
+            seen_row = cur.execute(
+                "SELECT 1 FROM op_gate_seen WHERE chat_id = ? AND user_id = ? LIMIT 1",
+                (cid, uid),
+            ).fetchone()
+            via_gate = 1 if seen_row else 0
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO op_channel_passes (chat_id, user_id, source, via_gate, passed_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (cid, uid, src, via_gate, now_ts),
+            )
+            inserted = cur.rowcount > 0
+            if inserted:
+                cur.execute(
+                    "UPDATE required_channels SET joins_count = joins_count + 1 WHERE chat_id = ?",
+                    (cid,),
+                )
+            conn.commit()
+            return inserted
     except Exception:
         return False
 
@@ -1730,79 +2082,203 @@ def record_op_pass(user_id, item_platform="pc"):
     if not user_id or is_admin(user_id):
         return
     try:
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute(
-            "INSERT OR IGNORE INTO op_passes (user_id, platform, passed_at) VALUES (?, ?, ?)",
-            (int(user_id), plat, int(time.time())),
-        )
-        conn.commit()
-        conn.close()
+        with closing(get_db()) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO op_passes (user_id, platform, passed_at) VALUES (?, ?, ?)",
+                (int(user_id), plat, int(time.time())),
+            )
+            conn.commit()
     except Exception:
         pass
 
 
 def get_op_stats():
-    """Возвращает статистику прошедших ОП по Java (pc) и Телефону (mobile)."""
-    stats = {"pc": 0, "mobile": 0}
+    """Возвращает статистику прошедших ОП по платформам, уникальным людям и каждому каналу."""
+    stats = {
+        "pc": 0,
+        "mobile": 0,
+        "total_unique": 0,
+        "joined_via_op_unique": 0,
+        "passed_member_unique": 0,
+        "passed_request_unique": 0,
+        "total_channel_entries": 0,
+        "requests_total": 0,
+        "by_channel": [],
+    }
     try:
-        conn = get_db()
-        cur = conn.cursor()
-        cur.execute("SELECT platform, COUNT(*) AS cnt FROM op_passes GROUP BY platform")
-        for r in cur.fetchall():
-            p = r["platform"]
-            if p in stats:
-                stats[p] = int(r["cnt"] or 0)
-        conn.close()
-    except Exception:
-        pass
+        with closing(get_db()) as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT platform, COUNT(*) AS cnt FROM op_passes GROUP BY platform")
+            for r in cur.fetchall():
+                p = r["platform"]
+                if p in ("pc", "mobile"):
+                    stats[p] = int(r["cnt"] or 0)
+
+            cur.execute("""
+                SELECT COUNT(DISTINCT user_id) AS cnt FROM (
+                    SELECT user_id FROM op_passes
+                    UNION
+                    SELECT user_id FROM op_channel_passes
+                )
+            """)
+            row_tot = cur.fetchone()
+            stats["total_unique"] = int((row_tot["cnt"] if row_tot else 0) or 0)
+
+            cur.execute("SELECT COUNT(DISTINCT user_id) AS cnt FROM op_channel_passes WHERE via_gate = 1")
+            row_via = cur.fetchone()
+            stats["joined_via_op_unique"] = int((row_via["cnt"] if row_via else 0) or 0)
+
+            cur.execute("SELECT COUNT(DISTINCT user_id) AS cnt FROM op_channel_passes WHERE source = 'member'")
+            row_mem = cur.fetchone()
+            stats["passed_member_unique"] = int((row_mem["cnt"] if row_mem else 0) or 0)
+
+            cur.execute("SELECT COUNT(DISTINCT user_id) AS cnt FROM op_channel_passes WHERE source = 'request'")
+            row_req = cur.fetchone()
+            stats["passed_request_unique"] = int((row_req["cnt"] if row_req else 0) or 0)
+
+            cur.execute("SELECT * FROM required_channels ORDER BY id ASC")
+            channels = [dict(r) for r in cur.fetchall()]
+
+            req_user_ids_seen = set()
+            total_entries = 0
+            for ch in channels:
+                cid = str(ch["chat_id"]).strip()
+                uname = str(ch.get("username") or "").strip().lstrip("@").lower()
+                if not uname and cid.startswith("@"):
+                    uname = cid[1:].lower()
+                inv_key = _channel_link_match_key(ch.get("invite_url") or "")
+
+                cur.execute("""
+                    SELECT
+                        COUNT(*) AS total,
+                        COALESCE(SUM(CASE WHEN via_gate = 1 THEN 1 ELSE 0 END), 0) AS via_gate,
+                        COALESCE(SUM(CASE WHEN source = 'member' THEN 1 ELSE 0 END), 0) AS members,
+                        COALESCE(SUM(CASE WHEN source = 'request' THEN 1 ELSE 0 END), 0) AS requests
+                    FROM op_channel_passes
+                    WHERE chat_id = ?
+                """, (cid,))
+                pr = cur.fetchone()
+                p_total = int((pr["total"] if pr else 0) or 0)
+                p_via = int((pr["via_gate"] if pr else 0) or 0)
+                p_mem = int((pr["members"] if pr else 0) or 0)
+                p_req = int((pr["requests"] if pr else 0) or 0)
+
+                conds = ["chat_id = ?"]
+                params = [cid]
+                if uname:
+                    conds.append("(username != '' AND lower(username) = ?)")
+                    params.append(uname)
+                if inv_key:
+                    conds.append("(invite_url != '' AND invite_url = ?)")
+                    params.append(inv_key)
+                cur.execute(
+                    "SELECT user_id, COALESCE(status, 'pending') AS status FROM join_requests WHERE " + " OR ".join(conds),
+                    params,
+                )
+                jr_rows = cur.fetchall()
+                jr_users = {int(r["user_id"]) for r in jr_rows}
+                jr_pending = {int(r["user_id"]) for r in jr_rows if r["status"] == "pending"}
+                req_user_ids_seen.update(jr_users)
+                total_entries += p_total
+
+                stats["by_channel"].append({
+                    "id": int(ch["id"]),
+                    "platform": ch.get("platform", "all"),
+                    "chat_id": cid,
+                    "title": ch.get("title") or cid,
+                    "is_request": bool(ch.get("is_request")),
+                    "passed_total": p_total,
+                    "passed_new": p_via,
+                    "passed_member": p_mem,
+                    "passed_request": p_req,
+                    "requests_total": len(jr_users),
+                    "requests_pending": len(jr_pending),
+                })
+
+            stats["total_channel_entries"] = total_entries
+            stats["requests_total"] = len(req_user_ids_seen)
+    except Exception as _st_err:
+        print(f"[OP_STATS] Ошибка расчёта статистики ОП: {_st_err}")
     return stats
 
 
-def get_subscription_statuses(user_id, item_platform="pc", *, strict=False):
+def _extract_member_check_result(member):
+    status = getattr(member, "status", "left")
+    if status in ("member", "administrator", "creator"):
+        return True, False
+    if status == "restricted":
+        return bool(getattr(member, "is_member", False)), False
+    if status == "kicked":
+        return False, True
+    return False, False
+
+
+def get_subscription_statuses(user_id, item_platform="pc", *, strict=False, allow_join_request=True, record_stats=False):
     channels = get_required_channels(item_platform)
     if not channels or not user_id or (not strict and is_admin(user_id)):
         return [], []
 
+    uid = int(user_id)
     statuses = []
     missing = []
     seen_chats = set()
     for ch in channels:
-        if ch["chat_id"] in seen_chats:
+        raw_cid = _clean_input_str(ch.get("chat_id"))
+        canon_cid = normalize_chat_id_str(raw_cid) or raw_cid
+        ch_uname = _clean_input_str(ch.get("username")).lstrip("@").lower()
+        if not ch_uname and canon_cid.startswith("@"):
+            ch_uname = canon_cid[1:].lower()
+        dedup_key = canon_cid if canon_cid.startswith("-") else (f"@{ch_uname}" if ch_uname else raw_cid)
+        if dedup_key in seen_chats:
             continue
-        seen_chats.add(ch["chat_id"])
+        seen_chats.add(dedup_key)
 
-        target_chat = ch["chat_id"]
-        if str(target_chat).lstrip("-").isdigit():
-            target_chat = int(target_chat)
+        target_chat = int(canon_cid) if re.fullmatch(r"-?\d+", canon_cid) else canon_cid
+        ch_invite = format_invite_url_full(ch.get("invite_url") or "")
 
         is_ok = False
+        is_banned = False
+        sub_source = ""
         failed = False
         try:
-            member = bot.get_chat_member(target_chat, int(user_id))
-            status = getattr(member, "status", "left")
-            if strict:
-                is_ok = status in ('member','administrator','creator') or (
-                    status == 'restricted' and bool(getattr(member, 'is_member', False)))
-            elif status not in ("left", "kicked"):
-                is_ok = True
+            member = bot.get_chat_member(target_chat, uid)
+            is_ok, is_banned = _extract_member_check_result(member)
+            if is_ok:
+                sub_source = "member"
         except Exception:
             failed = True
 
-        if not is_ok and not strict:
-            if has_join_request(target_chat, user_id):
+        # Каналы по заявкам: проверяем сохранённую заявку, если пользователь не забанен
+        if not is_ok and not is_banned and allow_join_request:
+            if has_join_request(canon_cid, uid, username=ch_uname, invite_url=ch_invite):
                 is_ok = True
-            elif not str(target_chat).lstrip("-").isdigit():
+                sub_source = "request"
+            elif not re.fullmatch(r"-?\d+", canon_cid):
                 try:
                     chat_obj = bot.get_chat(target_chat)
-                    if has_join_request(chat_obj.id, user_id):
+                    real_id = str(chat_obj.id)
+                    if real_id in seen_chats:
+                        continue
+                    seen_chats.add(real_id)
+                    if has_join_request(real_id, uid, username=(getattr(chat_obj, "username", "") or ch_uname), invite_url=ch_invite):
                         is_ok = True
+                        sub_source = "request"
                 except Exception:
                     pass
 
+        if record_stats:
+            if is_ok:
+                record_op_channel_pass(canon_cid, uid, sub_source or "member")
+            else:
+                record_op_gate_seen(canon_cid, uid)
+
         ch_info = dict(ch)
-        ch_info["check_failed"] = failed and not is_ok
+        ch_info["chat_id"] = canon_cid
+        ch_info["invite_url"] = ch_invite
+        ch_info["check_failed"] = failed and not is_ok and not is_banned
+        ch_info["is_banned"] = is_banned
         ch_info["is_subscribed"] = is_ok
+        ch_info["sub_source"] = sub_source
         statuses.append(ch_info)
         if not is_ok:
             missing.append(ch_info)
@@ -1811,7 +2287,7 @@ def get_subscription_statuses(user_id, item_platform="pc", *, strict=False):
 
 
 def check_user_subscriptions(user_id, item_platform="pc"):
-    _, missing = get_subscription_statuses(user_id, item_platform)
+    _, missing = get_subscription_statuses(user_id, item_platform, allow_join_request=True)
     return missing
 
 
@@ -2337,7 +2813,7 @@ def deliver_item_to_user_dm(target_chat_id, item_id):
         p=price(db,item_id)
         if not allowed(member(db,target_chat_id),item_id,p):
             return False, "Платный файл. Выберите покупку или /premium.", []
-    all_statuses, missing = get_subscription_statuses(target_chat_id, item.get("platform", "pc"), strict=(p==0))
+    all_statuses, missing = get_subscription_statuses(target_chat_id, item.get("platform", "pc"), strict=(p==0), allow_join_request=True, record_stats=True)
     if missing:
         return False, "SUB_REQUIRED", all_statuses
 
@@ -2398,10 +2874,10 @@ def deliver_item_to_user_dm(target_chat_id, item_id):
         conn.commit()
         conn.close()
 
-        # Засчитываем прохождение ОП (подписок) по платформе и для кликовой ссылки
+        # Засчитываем прохождение ОП (подписок) по платформе и для кликовой ссылки только если ОП реально была
         if all_statuses:
             record_op_pass(target_chat_id, item.get("platform", "pc"))
-        mark_click_link_op_passed(target_chat_id)
+            mark_click_link_op_passed(target_chat_id)
         return True, "Предмет выдан в ЛС!", []
     except Exception as e:
         err = str(e)
@@ -3666,10 +4142,10 @@ button:active{transform:scale(.955)}button:disabled{opacity:.6;cursor:default}
           const count=r.channels.filter(c=>c.is_subscribed).length;
           const chs = (r.channels || []).map(ch => `
             <div class="op-ch">
-              <span>${ch.is_subscribed ? '✓ ' : '⊘ '}${esc(ch.title)}${ch.check_failed?' · проверка недоступна':''}</span>
-              <button type="button" data-ch-url="${esc(ch.invite_url)}">${ch.is_subscribed ? 'Открыть' : 'Подписаться ↗'}</button>
+              <span>${ch.is_subscribed ? '✓ ' : '⊘ '}${esc(ch.title)}${ch.is_subscribed && ch.sub_source==='request'?' · заявка':''}${!ch.is_subscribed && ch.is_banned?' · бан':(!ch.is_subscribed && ch.check_failed?' · проверка недоступна':(!ch.is_subscribed && ch.is_request?' · по заявке':''))}</span>
+              <button type="button" data-ch-url="${esc(ch.invite_url)}">${ch.is_subscribed ? 'Открыть' : (ch.is_request ? 'Подать заявку ↗' : 'Подписаться ↗')}</button>
             </div>`).join('');
-          opBox.innerHTML = `<div class="op-gate"><h4>Обязательная подписка · ${count} из ${r.channels.length}</h4><p class="hint">Вступите в каналы и вернитесь сюда для проверки.</p>${chs}<button type="button" class="marketBtn" id="retrySub">Проверить и скачать</button></div>`;
+          opBox.innerHTML = `<div class="op-gate"><h4>Обязательная подписка · ${count} из ${r.channels.length}</h4><p class="hint">Вступите в каналы (для каналов по заявкам достаточно подать заявку) и вернитесь сюда для проверки.</p>${chs}<button type="button" class="marketBtn" id="retrySub">Проверить и скачать</button></div>`;
           el('retrySub').onclick=()=>dlBtn.click();
           opBox.scrollIntoView({block:'nearest',behavior:'smooth'});
           opBox.querySelectorAll('[data-ch-url]').forEach(b => {
@@ -4367,20 +4843,40 @@ def send_subscription_gate_dm(chat_id, channels_status, item_id, message_id=None
 
     for ch in channels_status:
         sub_ok = bool(ch.get("is_subscribed"))
+        ch_title_raw = str(ch.get("title") or ch.get("chat_id") or "Канал")
+        ch_title = escape_html(ch_title_raw)
+        ch_url = format_invite_url_full(ch.get("invite_url") or "")
+        url_ok = is_valid_tg_button_url(ch_url)
+        is_req = bool(ch.get("is_request"))
         if sub_ok:
             done_cnt += 1
-            status_lines.append(f"{ui_icon('check')} <b>{escape_html(ch['title'])}</b> — <i>Подписан</i>")
-            ikb.add(ik_btn(f"✓ {ch['title']} (Подписан)", style="success", url=ch["invite_url"]))
+            if ch.get("sub_source") == "request":
+                status_lines.append(f"{ui_icon('check')} <b>{ch_title}</b> — <i>Заявка подана</i>")
+                if url_ok:
+                    ikb.add(ik_btn(f"✓ {ch_title_raw[:40]} (Заявка)", style="success", url=ch_url))
+            else:
+                status_lines.append(f"{ui_icon('check')} <b>{ch_title}</b> — <i>Подписан</i>")
+                if url_ok:
+                    ikb.add(ik_btn(f"✓ {ch_title_raw[:40]} (Подписан)", style="success", url=ch_url))
         else:
-            reason = 'Проверка недоступна, попробуйте позже' if ch.get('check_failed') else 'Нет подтверждённой подписки'
-            status_lines.append(f"{ui_icon('lock')} <b>{escape_html(ch['title'])}</b> — <i>{reason}</i>")
-            ikb.add(ik_btn(f"Подписаться: {ch['title']}", icon_key="link", style="primary", url=ch["invite_url"]))
+            if ch.get("is_banned"):
+                reason = "Доступ в канал заблокирован"
+            elif ch.get("check_failed"):
+                reason = "Проверка недоступна, попробуйте позже"
+            elif is_req:
+                reason = "Подайте заявку в канал"
+            else:
+                reason = "Нет подписки"
+            status_lines.append(f"{ui_icon('lock')} <b>{ch_title}</b> — <i>{reason}</i>")
+            if url_ok:
+                prefix = "Подать заявку: " if is_req else "Подписаться: "
+                ikb.add(ik_btn(f"{prefix}{ch_title_raw[:42]}", icon_key="link", style="primary", url=ch_url))
 
     ikb.add(ik_btn(f"Проверить подписку ({done_cnt}/{total_cnt})", icon_key="check", style="success", callback_data=f"chk_sub:{item_id}"))
 
     gate_text = (
         f"<blockquote>{ui_icon('lock')} <b>Доступ ограничен ({done_cnt} из {total_cnt})</b>\n"
-        f"{ui_icon('desc')} Подпишитесь на все каналы ниже, чтобы получить файл:\n\n"
+        f"{ui_icon('desc')} Подпишитесь на все каналы ниже (для каналов по заявкам достаточно подать заявку) и нажмите «Проверить подписку»:\n\n"
         + "\n".join(status_lines)
         + "</blockquote>"
     )
@@ -4389,7 +4885,8 @@ def send_subscription_gate_dm(chat_id, channels_status, item_id, message_id=None
             bot.edit_message_text(gate_text, chat_id=chat_id, message_id=message_id, reply_markup=ikb)
             return
         except Exception as exc:
-            if "message is not modified" in str(exc).lower():return
+            if "message is not modified" in str(exc).lower():
+                return
     bot.send_message(chat_id, gate_text, reply_markup=ikb)
 
 
@@ -4693,6 +5190,365 @@ def get_admin_panel_inline(pending_cnt=0):
     return ikb
 
 
+def extract_forwarded_channel(message):
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        otype = getattr(origin, "type", "")
+        if otype == "channel":
+            ch = getattr(origin, "chat", None)
+            if ch is not None:
+                return ch
+        if otype == "chat":
+            sch = getattr(origin, "sender_chat", None)
+            if sch is not None:
+                return sch
+    try:
+        if hasattr(message, "json") and isinstance(message.json, dict):
+            raw_f = message.json.get("forward_from_chat")
+            if isinstance(raw_f, dict) and raw_f.get("id"):
+                return types.Chat.de_json(raw_f)
+    except Exception:
+        pass
+    return None
+
+
+def parse_channel_input(raw_text):
+    """Разбирает любой ввод админа: @username, t.me/..., t.me/c/ID/msg, -100ID, 100ID, инвайт-ссылку и флаг заявки."""
+    s = _clean_input_str(raw_text)
+    if not s:
+        return {"chat_ref": "", "invite_url": "", "is_request": None}
+
+    tokens = [t.strip() for t in re.split(r"[\s,;]+", s) if t.strip()]
+    chat_ref = ""
+    invite_url = ""
+    is_request = None
+    req_words = {"заявка", "заявки", "заявочный", "заявкам", "req", "request", "joinreq"}
+    mem_words = {"обычный", "подписка", "вступление", "member", "open"}
+
+    for tok in tokens:
+        tl = tok.lower()
+        if tl in req_words:
+            is_request = 1
+            continue
+        if tl in mem_words:
+            is_request = 0
+            continue
+
+        m_tgj = re.match(r"^tg://join\?invite=([A-Za-z0-9_-]+)", tok, flags=re.I)
+        if m_tgj:
+            invite_url = "https://t.me/+" + m_tgj.group(1)
+            continue
+
+        m_tgd = re.match(r"^tg://resolve\?domain=([A-Za-z0-9_]+)", tok, flags=re.I)
+        if m_tgd:
+            if not chat_ref:
+                chat_ref = "@" + m_tgd.group(1).lower()
+            if not invite_url:
+                invite_url = f"https://t.me/{m_tgd.group(1)}"
+            continue
+
+        tok_no_proto = re.sub(r"^https?://", "", tok, flags=re.I)
+        m_c = re.match(r"^(?:t\.me|telegram\.me|telegram\.dog)/c/(\d+)(?:/\d+)?", tok_no_proto, flags=re.I)
+        if m_c:
+            chat_ref = "-100" + m_c.group(1)
+            continue
+
+        m_inv = re.match(r"^(?:t\.me|telegram\.me|telegram\.dog)/(?:\+[A-Za-z0-9_-]+|joinchat/[A-Za-z0-9_-]+)", tok_no_proto, flags=re.I)
+        if m_inv or tok.startswith("+") or tl.startswith("joinchat/"):
+            raw_inv = tok
+            if tok.startswith("+") or tl.startswith("joinchat/"):
+                raw_inv = "https://t.me/" + tok
+            elif not re.match(r"^https?://", tok, flags=re.I):
+                raw_inv = "https://" + tok_no_proto
+            invite_url = raw_inv.split("#", 1)[0].split("?", 1)[0].rstrip("/")
+            continue
+
+        if re.fullmatch(r"-100\d{6,}", tok) or re.fullmatch(r"-\d{6,}", tok):
+            chat_ref = tok
+            continue
+        if re.fullmatch(r"100\d{8,}", tok):
+            chat_ref = "-" + tok
+            continue
+
+        m_pub = re.match(r"^(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([A-Za-z][A-Za-z0-9_]{3,})(?:/\d+)?(?:[?#].*)?$", tok_no_proto, flags=re.I)
+        if m_pub and m_pub.group(1).lower() not in ("c", "joinchat", "addstickers", "addemoji", "share", "proxy", "s"):
+            uname = m_pub.group(1)
+            if not chat_ref:
+                chat_ref = "@" + uname.lower()
+            if not invite_url:
+                invite_url = f"https://t.me/{uname}"
+            continue
+
+        if tok.startswith("@"):
+            uname = tok[1:].split("/", 1)[0].split("?", 1)[0]
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{3,}", uname):
+                if not chat_ref:
+                    chat_ref = "@" + uname.lower()
+                if not invite_url:
+                    invite_url = f"https://t.me/{uname}"
+                continue
+
+        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", tok) and not chat_ref:
+            chat_ref = "@" + tok.lower()
+            if not invite_url:
+                invite_url = f"https://t.me/{tok}"
+            continue
+
+        if re.match(r"^https?://", tok, flags=re.I) and not invite_url:
+            invite_url = tok
+
+    return {"chat_ref": chat_ref, "invite_url": invite_url, "is_request": is_request}
+
+
+def _check_bot_rights_in_channel(chat_id):
+    """Возвращает (is_admin_ok, can_invite_users, note_text)."""
+    try:
+        bot_id = bot.get_me().id
+        bm = bot.get_chat_member(chat_id, bot_id)
+        st = getattr(bm, "status", "")
+        if st in ("administrator", "creator"):
+            can_inv = True if st == "creator" else bool(getattr(bm, "can_invite_users", False))
+            return True, can_inv, ""
+        return False, False, f"статус бота: {st or 'left'}"
+    except Exception as e:
+        return False, False, str(e)
+
+
+def show_adm_channels(chat_id, message_id=None, notice_text=""):
+    op_st = get_op_stats()
+    channels = get_required_channels()
+    ch_stats_map = {str(x["chat_id"]): x for x in op_st.get("by_channel", [])}
+    ikb = types.InlineKeyboardMarkup()
+    lines = []
+    if notice_text:
+        lines.append(notice_text)
+        lines.append("")
+    lines.extend([
+        f"{ui_icon('lock')} <b>Обязательная подписка (ОП)</b>",
+        "Добавьте бота администратором в каждый канал (для каналов по заявкам включите право <b>«Приглашать пользователей»</b>).",
+        "Для FREE и смены версии проверяются все пользователи, включая админов. Поданные заявки засчитываются автоматически.",
+        "",
+        f"{ui_icon('top_dl')} <b>Итого по ОП (без админов):</b>",
+        f"   • Прошли ОП (уник.): <b>{op_st.get('total_unique', 0)}</b> (Java: <b>{op_st.get('pc', 0)}</b> · Телефон: <b>{op_st.get('mobile', 0)}</b>)",
+        f"   • Новых (зашли после окна ОП): <b>{op_st.get('joined_via_op_unique', 0)}</b>",
+        f"   • Вступили: <b>{op_st.get('passed_member_unique', 0)}</b> · По заявкам: <b>{op_st.get('passed_request_unique', 0)}</b> · Заявок получено: <b>{op_st.get('requests_total', 0)}</b>",
+        "",
+    ])
+
+    if not channels:
+        lines.append("<i>Каналы не добавлены.</i>")
+    else:
+        for ch in channels:
+            p_lbl = platform_label(ch.get("platform", "all"))
+            cid = str(ch.get("chat_id") or "")
+            st = ch_stats_map.get(cid, {})
+            is_req = bool(ch.get("is_request"))
+            mode_lbl = "по заявкам" if is_req else "подписка"
+            short_title = (ch.get("title") or cid)[:28]
+            lines.append(
+                f"{ui_icon('link')} <b>[{p_lbl}]</b> {escape_html(ch['title'])} <i>({mode_lbl})</i>\n"
+                f"   ID: <code>{escape_html(cid)}</code>\n"
+                f"   Зашло по ОП: <b>{st.get('passed_total', 0)}</b> (новых: <b>{st.get('passed_new', 0)}</b> · вступ.: <b>{st.get('passed_member', 0)}</b> · по заявкам: <b>{st.get('passed_request', 0)}</b>)\n"
+                f"   Заявок получено ботом: <b>{st.get('requests_total', 0)}</b> (ожидают: <b>{st.get('requests_pending', 0)}</b>)"
+            )
+            ikb.row(
+                ik_btn(f"{'Заявки' if is_req else 'Обыч.'}: {short_title[:16]}", callback_data=f"adm_ch_mode:{ch['id']}"),
+                ik_btn(f"✕ {short_title[:18]}", style="danger", callback_data=f"adm_del_ch:{ch['id']}"),
+            )
+
+    ikb.row(
+        ik_btn("+ Канал (Телефон)", icon_key="phone", callback_data="adm_add_ch:mobile"),
+        ik_btn("+ Канал (ПК)", icon_key="pc", callback_data="adm_add_ch:pc"),
+    )
+    ikb.add(ik_btn("+ Канал (Все версии)", icon_key="lock", style="primary", callback_data="adm_add_ch:all"))
+    if channels:
+        ikb.row(
+            ik_btn("Обновить", icon_key="check", callback_data="adm_channels"),
+            ik_btn("Проверить права бота", icon_key="search", callback_data="adm_ch_check_rights"),
+        )
+    else:
+        ikb.add(ik_btn("Обновить", icon_key="check", callback_data="adm_channels"))
+    ikb.add(ik_btn("Назад", callback_data="adm_home"))
+    text = "<blockquote>" + "\n".join(lines) + "</blockquote>"
+    if message_id:
+        try:
+            bot.edit_message_text(text, chat_id=chat_id, message_id=message_id, reply_markup=ikb, disable_web_page_preview=True)
+            return
+        except Exception as exc:
+            if "message is not modified" in str(exc).lower():
+                return
+    bot.send_message(chat_id, text, reply_markup=ikb, disable_web_page_preview=True)
+
+
+def process_admin_add_channel_message(message):
+    user_id = message.from_user.id
+    chat_id = message.chat.id
+    raw_text = (message.text or message.caption or "").strip()
+    if raw_text.lower() in ("/cancel", "отмена", "cancel"):
+        admin_states.pop(user_id, None)
+        channel_drafts.pop(user_id, None)
+        show_adm_channels(chat_id, notice_text=f"{ui_icon('info')} Добавление канала отменено.")
+        return
+
+    draft = channel_drafts.setdefault(user_id, {"platform": "all"})
+    ch_plat = draft.get("platform", "all")
+    cancel_kb = types.InlineKeyboardMarkup()
+    cancel_kb.add(ik_btn("Отмена", style="danger", callback_data="adm_channels"))
+
+    fchat = extract_forwarded_channel(message)
+    parsed = parse_channel_input(raw_text) if not fchat else {"chat_ref": "", "invite_url": "", "is_request": None}
+
+    is_request_flag = draft.get("pending_is_request")
+    if parsed.get("is_request") is not None:
+        is_request_flag = parsed["is_request"]
+
+    if fchat is not None:
+        f_type = getattr(fchat, "type", "")
+        if f_type not in ("channel", "supergroup", "group"):
+            bot.send_message(
+                chat_id,
+                f"<blockquote>{ui_icon('lock')} Это не канал и не группа. Перешлите пост из нужного канала или отправьте <code>@username</code> / <code>-100ID</code>.</blockquote>",
+                reply_markup=cancel_kb,
+            )
+            return
+        lookup_ref = fchat.id
+        invite_url = draft.get("pending_invite_url") or ""
+        fallback_title = getattr(fchat, "title", "") or "Канал"
+        fallback_uname = (getattr(fchat, "username", "") or "").strip().lstrip("@").lower()
+    else:
+        chat_ref = parsed["chat_ref"] or draft.get("pending_chat_id") or ""
+        invite_url = parsed["invite_url"] or draft.get("pending_invite_url") or ""
+        fallback_title = draft.get("pending_title") or ""
+        fallback_uname = draft.get("pending_username") or ""
+
+        if not chat_ref and invite_url:
+            draft["pending_invite_url"] = invite_url
+            if is_request_flag is not None:
+                draft["pending_is_request"] = is_request_flag
+            bot.send_message(
+                chat_id,
+                f"<blockquote>{ui_icon('link')} Ссылка сохранена: <code>{escape_html(invite_url)}</code>\n\n"
+                "Теперь <b>перешлите любой пост</b> из этого канала (текст, фото, видео или файл) "
+                "или отправьте его числовой ID (например, <code>-1001234567890</code>).</blockquote>",
+                reply_markup=cancel_kb,
+                disable_web_page_preview=True,
+            )
+            return
+
+        if not chat_ref:
+            bot.send_message(
+                chat_id,
+                f"<blockquote>{ui_icon('lock')} Не удалось распознать канал.\n"
+                "Отправьте одно из следующих:\n"
+                "• <code>@username</code> или <code>https://t.me/username</code>\n"
+                "• <code>-100ID https://t.me/+ссылка</code>\n"
+                "• <b>перешлите любой пост</b> из канала (текст/фото/видео/файл)\n"
+                "<i>Для пометки режима заявок можно дописать слово <code>заявка</code>.</i></blockquote>",
+                reply_markup=cancel_kb,
+            )
+            return
+
+        lookup_ref = int(chat_ref) if re.fullmatch(r"-?\d+", str(chat_ref)) else str(chat_ref)
+
+    try:
+        info = bot.get_chat(lookup_ref)
+    except Exception as e:
+        err_s = str(e)
+        if isinstance(lookup_ref, int) and fchat is not None:
+            bot.send_message(
+                chat_id,
+                f"<blockquote>{ui_icon('lock')} Бот не видит пересланный канал <b>{escape_html(fallback_title)}</b> (<code>{lookup_ref}</code>).\n"
+                f"Ошибка: <code>{escape_html(err_s[:220])}</code>\n\n"
+                "Сначала <b>добавьте бота администратором</b> в этот канал (для заявок включите право «Приглашать пользователей»), затем отправьте пост ещё раз.</blockquote>",
+                reply_markup=cancel_kb,
+            )
+            return
+        bot.send_message(
+            chat_id,
+            f"<blockquote>{ui_icon('lock')} Не удалось получить канал <code>{escape_html(str(lookup_ref))}</code>.\n"
+            f"Ошибка: <code>{escape_html(err_s[:220])}</code>\n\n"
+            "Проверьте, что бот добавлен в администраторы канала и ID/ссылка указаны верно, затем попробуйте снова.</blockquote>",
+            reply_markup=cancel_kb,
+        )
+        return
+
+    info_type = getattr(info, "type", "")
+    if info_type not in ("channel", "supergroup", "group"):
+        bot.send_message(
+            chat_id,
+            f"<blockquote>{ui_icon('lock')} Это не канал/группа (тип: <code>{escape_html(info_type)}</code>). Отправьте канал.</blockquote>",
+            reply_markup=cancel_kb,
+        )
+        return
+
+    canon_id = str(info.id)
+    ch_title = _clean_input_str(getattr(info, "title", "")) or fallback_title or canon_id
+    ch_uname = _clean_input_str(getattr(info, "username", "") or fallback_uname).lstrip("@").lower()
+
+    if not invite_url:
+        if ch_uname:
+            invite_url = f"https://t.me/{ch_uname}"
+        else:
+            existing_inv = _clean_input_str(getattr(info, "invite_link", "") or "")
+            if is_valid_tg_button_url(existing_inv):
+                invite_url = existing_inv
+            else:
+                try:
+                    exported = bot.export_chat_invite_link(info.id)
+                    if is_valid_tg_button_url(exported):
+                        invite_url = exported
+                except Exception:
+                    invite_url = ""
+
+    if not invite_url or not is_valid_tg_button_url(invite_url):
+        draft["pending_chat_id"] = canon_id
+        draft["pending_title"] = ch_title
+        draft["pending_username"] = ch_uname
+        if is_request_flag is not None:
+            draft["pending_is_request"] = is_request_flag
+        bot.send_message(
+            chat_id,
+            f"<blockquote>{ui_icon('link')} Канал найден: <b>{escape_html(ch_title)}</b> (<code>{canon_id}</code>), "
+            "но у него нет публичного @username и бот не смог получить ссылку автоматически.\n\n"
+            "Просто отправьте следующим сообщением <b>ссылку-приглашение</b> (например, <code>https://t.me/+...</code>).</blockquote>",
+            reply_markup=cancel_kb,
+            disable_web_page_preview=True,
+        )
+        return
+
+    updated, saved_cid = add_required_channel(
+        ch_plat,
+        canon_id,
+        ch_title,
+        invite_url,
+        username=ch_uname,
+        is_request=is_request_flag,
+    )
+    admin_states.pop(user_id, None)
+    channel_drafts.pop(user_id, None)
+
+    is_adm_ok, can_inv_ok, rights_note = _check_bot_rights_in_channel(info.id)
+    warn_lines = []
+    if not is_adm_ok:
+        warn_lines.append(
+            f"⚠️ <b>Внимание:</b> бот не является администратором в канале ({escape_html(rights_note[:120])}). "
+            "Без прав админа проверка подписки и заявки работать не будут!"
+        )
+    elif not can_inv_ok:
+        warn_lines.append(
+            "⚠️ У бота выключено право <b>«Приглашать пользователей»</b>. "
+            "Если канал по заявкам — включите это право, иначе Telegram не будет присылать заявки."
+        )
+
+    action_lbl = "обновлён" if updated else "добавлен"
+    notice = (
+        f"{ui_icon('check')} Канал <b>{escape_html(ch_title)}</b> (<code>{escape_html(saved_cid)}</code>) "
+        f"{action_lbl} в ОП ({platform_label(ch_plat)})."
+        + (("\n" + "\n".join(warn_lines)) if warn_lines else "\n✓ Права бота в порядке.")
+    )
+    show_adm_channels(chat_id, notice_text=notice)
+
+
 def show_admin_panel(chat_id, user_id):
     if not is_admin(user_id):
         bot.send_message(chat_id, "⊘ Нет прав доступа.")
@@ -4726,8 +5582,8 @@ def show_admin_panel(chat_id, user_id):
         f"{ui_icon('phone')} <b>Телефон:</b> {p_stats['mobile']['unique_users']} чел. ({p_stats['mobile']['downloads']} скач.)\n"
         f"{ui_icon('pc')} <b>Компьютер:</b> {p_stats['pc']['unique_users']} чел. ({p_stats['pc']['downloads']} скач.)\n"
         f"{ui_icon('check')} <b>Заявок от пользователей:</b> {pending_count}\n"
-        f"{ui_icon('lock')} <b>Прошли ОП:</b> Java — <b>{op_stats.get('pc', 0)}</b> · На телефон — <b>{op_stats.get('mobile', 0)}</b> (всего: <b>{op_stats.get('pc', 0) + op_stats.get('mobile', 0)}</b>)\n"
-        f"{ui_icon('lock')} <b>Каналов в ОП:</b> {len(channels)}\n"
+        f"{ui_icon('lock')} <b>Прошли ОП:</b> Java — <b>{op_stats.get('pc', 0)}</b> · Телефон — <b>{op_stats.get('mobile', 0)}</b> (уник.: <b>{op_stats.get('total_unique', 0)}</b> · новых после ОП: <b>{op_stats.get('joined_via_op_unique', 0)}</b>)\n"
+        f"{ui_icon('lock')} <b>Каналов в ОП:</b> {len(channels)} (входов: <b>{op_stats.get('total_channel_entries', 0)}</b> · заявок: <b>{op_stats.get('requests_total', 0)}</b>)\n"
         f"{ui_icon('link')} <b>Кликовых ссылок:</b> {len(get_all_click_links())} (уник.: {sum(int(x.get('unique_users') or 0) for x in get_all_click_links())} · ОП: {sum(int(x.get('passed_op') or 0) for x in get_all_click_links())})\n"
         f"{ui_icon('support')} <b>Поддержка:</b> <code>{escape_html(sup_url)}</code></blockquote>"
     )
@@ -5702,14 +6558,16 @@ def rp_access(uid,s,mid=None):
     def button(title,icon,action):
         return ik_btn(title,icon_key=icon,callback_data='rpc:'+s['key']+':'+action)
     platform='all' if s['mobile'] is None else ('mobile' if s['mobile'] else 'pc')
-    statuses,missing=get_subscription_statuses(uid,platform,strict=True)
+    statuses,missing=get_subscription_statuses(uid,platform,strict=True,allow_join_request=True,record_stats=True)
     if rp_current(uid) is not s:return False
     if missing:
-        text='<b>Поменять версию пака</b>\n\nПодпишитесь на каналы и нажмите «Проверить подписку». Заявка без вступления не засчитывается.'
+        text='<b>Поменять версию пака</b>\n\nПодпишитесь на каналы (для каналов по заявкам достаточно подать заявку) и нажмите «Проверить подписку».'
         if s['doc']:text+='\nПак сохранён на время этой сессии.'
         if any(c.get('check_failed') for c in missing):text+='\nЧасть каналов проверить не удалось. Попробуйте позже или сообщите администратору.'
         for channel in missing:
-            kb.row(ik_btn(channel['title'][:60],icon_key='link',url=channel['invite_url']))
+            c_title = (channel['title'][:50] + ' (заявка)') if channel.get('is_request') else channel['title'][:60]
+            if is_valid_tg_button_url(channel.get('invite_url') or ''):
+                kb.row(ik_btn(c_title,icon_key='link',url=channel['invite_url']))
         kb.row(button(f"Проверить подписку ({len(statuses)-len(missing)}/{len(statuses)})",'check','check'))
         if platform!='all' and (not s['doc'] or s['doc'].file_name.lower().endswith('.zip')):
             kb.row(button('Другая платформа','left','platform'))
@@ -6470,6 +7328,10 @@ def on_photo(message):
     user_id = message.from_user.id
     state = admin_states.get(user_id)
 
+    if state == "add_channel" and is_admin(user_id):
+        process_admin_add_channel_message(message)
+        return
+
     if state == "upload_media" and upload_drafts.get(user_id):
         with UPLOAD_STATUS_LOCK:
             draft = upload_drafts.setdefault(user_id, {})
@@ -6498,6 +7360,10 @@ def on_video(message):
     user_id = message.from_user.id
     state = admin_states.get(user_id)
 
+    if state == "add_channel" and is_admin(user_id):
+        process_admin_add_channel_message(message)
+        return
+
     if state == "upload_media" and upload_drafts.get(user_id):
         with UPLOAD_STATUS_LOCK:
             draft = upload_drafts.setdefault(user_id, {})
@@ -6525,6 +7391,9 @@ def on_video(message):
 def on_animation(message):
     user_id = message.from_user.id
     state = admin_states.get(user_id)
+    if state == "add_channel" and is_admin(user_id):
+        process_admin_add_channel_message(message)
+        return
     if state == "broadcast_wait" and is_admin(user_id) and message.animation:
         prev_btn = (broadcast_drafts.get(user_id) or {}).get("button")
         broadcast_drafts[user_id] = {
@@ -6538,9 +7407,19 @@ def on_animation(message):
         _send_broadcast_preview(message.chat.id, user_id)
 
 
+@bot.message_handler(content_types=["audio", "voice", "video_note", "sticker"])
+def on_other_media_for_channel(message):
+    user_id = message.from_user.id if message.from_user else 0
+    if user_id and admin_states.get(user_id) == "add_channel" and is_admin(user_id):
+        process_admin_add_channel_message(message)
+
+
 @bot.message_handler(content_types=["document"])
 def on_document(message):
     uid=message.from_user.id
+    if admin_states.get(uid) == "add_channel" and is_admin(uid):
+        process_admin_add_channel_message(message)
+        return
     if message.chat.id==uid and not admin_states.get(uid) and (
         rp_current(uid) or RP_PART.fullmatch(message.document.file_name or "")
         or (message.document.file_name or "").lower().endswith((".zip",".mcpack"))
@@ -7140,34 +8019,54 @@ def on_callback(call):
 
     if data == "adm_channels":
         bot.answer_callback_query(call.id)
+        admin_states.pop(user_id, None)
+        channel_drafts.pop(user_id, None)
+        show_adm_channels(call.message.chat.id)
+        return
+
+    if data == "adm_ch_check_rights":
+        bot.answer_callback_query(call.id, "Проверяю права бота…")
         channels = get_required_channels()
-        ikb = types.InlineKeyboardMarkup()
-        lines = [f"{ui_icon('lock')} <b>Обязательная подписка (ОП)</b>", "Добавьте бота администратором в каждый канал. Для FREE и смены версии проверяется вступление, в том числе у администраторов бота."]
-
+        r_lines = [f"{ui_icon('search')} <b>Права бота в каналах ОП:</b>"]
         if not channels:
-            lines.append("<i>Каналы не добавлены.</i>")
+            r_lines.append("<i>Каналов нет.</i>")
         else:
+            seen_r = set()
             for ch in channels:
-                p_lbl = platform_label(ch.get("platform", "all"))
-                lines.append(f"{ui_icon('link')} <b>[{p_lbl}]</b> {escape_html(ch['title'])} (<code>{escape_html(ch['chat_id'])}</code>)")
-                ikb.add(
-                    ik_btn(
-                        f"✕ Удалить [{p_lbl}]: {ch['title']}",
-                        callback_data=f"adm_del_ch:{ch['id']}",
-                    )
-                )
+                cid = str(ch["chat_id"])
+                if cid in seen_r:
+                    continue
+                seen_r.add(cid)
+                target_c = int(cid) if re.fullmatch(r"-?\d+", cid) else cid
+                ok_a, ok_i, note = _check_bot_rights_in_channel(target_c)
+                if ok_a and ok_i:
+                    r_lines.append(f"{ui_icon('check')} <b>{escape_html(ch['title'])}</b> — админ, право заявок ✓")
+                elif ok_a:
+                    r_lines.append(f"⚠️ <b>{escape_html(ch['title'])}</b> — админ, <b>нет права «Приглашать пользователей»</b>")
+                else:
+                    r_lines.append(f"{ui_icon('lock')} <b>{escape_html(ch['title'])}</b> — <b>не админ / недоступен</b> ({escape_html(note[:90])})")
+        show_adm_channels(call.message.chat.id, notice_text="\n".join(r_lines))
+        return
 
-        ikb.row(
-            ik_btn("+ Канал (Телефон)", icon_key="phone", callback_data="adm_add_ch:mobile"),
-            ik_btn("+ Канал (ПК)", icon_key="pc", callback_data="adm_add_ch:pc"),
+    if data.startswith("adm_ch_mode:"):
+        row_id = int(data.split(":", 1)[1])
+        res_m = toggle_required_channel_mode(row_id)
+        if not res_m:
+            bot.answer_callback_query(call.id, "Канал не найден", show_alert=True)
+            return
+        m_txt = "по заявкам" if res_m["is_request"] else "обычная подписка"
+        bot.answer_callback_query(call.id, f"Режим: {m_txt}")
+        show_adm_channels(
+            call.message.chat.id,
+            message_id=call.message.message_id,
+            notice_text=f"{ui_icon('check')} <b>{escape_html(res_m['title'])}</b> → режим: <b>{m_txt}</b>.",
         )
-        ikb.add(ik_btn("+ Канал (Все версии)", icon_key="lock", style="primary", callback_data="adm_add_ch:all"))
-        ikb.add(ik_btn("Назад", callback_data="adm_home"))
-        bot.send_message(call.message.chat.id, "<blockquote>" + "\n".join(lines) + "</blockquote>", reply_markup=ikb, disable_web_page_preview=True)
         return
 
     if data.startswith("adm_add_ch:"):
         plat = data.split(":", 1)[1]
+        if plat not in ("mobile", "pc", "all"):
+            plat = "all"
         bot.answer_callback_query(call.id)
         admin_states[user_id] = "add_channel"
         channel_drafts[user_id] = {"platform": plat}
@@ -7176,18 +8075,28 @@ def on_callback(call):
         ikb.add(ik_btn("Отмена", style="danger", callback_data="adm_channels"))
         bot.send_message(
             call.message.chat.id,
-            f"<blockquote>{ui_icon('lock')} <b>Канал ОП · {p_lbl}</b>\n"
-            "Добавьте бота в админы канала и отправьте <code>@username</code>, "
-            "связку <code>-100ID https://t.me/+ссылка</code> или перешлите пост из канала:</blockquote>",
+            f"<blockquote>{ui_icon('lock')} <b>Добавление канала ОП · {p_lbl}</b>\n\n"
+            "1) Добавьте бота <b>администратором</b> в канал.\n"
+            "   <i>Для каналов по заявкам включите право «Приглашать пользователей».</i>\n"
+            "2) Отправьте одно из следующих:\n"
+            "• <code>@username</code> или <code>https://t.me/username</code>\n"
+            "• связку <code>-100ID https://t.me/+ссылка</code> (можно и в обратном порядке)\n"
+            "• просто <b>перешлите любой пост</b> из канала (текст, фото, видео, GIF или файл)\n"
+            "• или пришлите сперва <code>https://t.me/+ссылка</code>, а затем перешлите пост</blockquote>",
             reply_markup=ikb,
+            disable_web_page_preview=True,
         )
         return
 
     if data.startswith("adm_del_ch:"):
         row_id = int(data.split(":", 1)[1])
-        remove_required_channel(row_id)
-        bot.answer_callback_query(call.id, "Удалено")
-        bot.send_message(call.message.chat.id, f"<blockquote>{ui_icon('check')} Канал удалён.</blockquote>")
+        deleted = remove_required_channel(row_id)
+        bot.answer_callback_query(call.id, "Удалено" if deleted else "Уже удалено")
+        show_adm_channels(
+            call.message.chat.id,
+            message_id=call.message.message_id,
+            notice_text=f"{ui_icon('check')} Канал удалён." if deleted else f"{ui_icon('info')} Канал уже был удалён.",
+        )
         return
 
     if data.startswith("adm_edit_title:"):
@@ -7304,6 +8213,7 @@ def on_callback(call):
         """)
         top_users = [dict(r) for r in cur.fetchall()]
         conn.close()
+        op_st_main = get_op_stats()
 
         top_lines = []
         if top_users:
@@ -7325,6 +8235,7 @@ def on_callback(call):
             f"{ui_icon('info')} <b>Пользователей:</b> {users_cnt}\n"
             f"{ui_icon('pack')} <b>Файлов в каталоге:</b> {packs_cnt}\n"
             f"{ui_icon('downloads')} <b>Скачиваний:</b> {dl_cnt}\n"
+            f"{ui_icon('lock')} <b>Прошли ОП:</b> {op_st_main.get('total_unique', 0)} уник. (новых после ОП: {op_st_main.get('joined_via_op_unique', 0)} · заявок: {op_st_main.get('requests_total', 0)})\n"
             f"{ui_icon('rating')} <b>Оценок:</b> {ratings_cnt}"
             + ("\n".join(top_lines) if top_lines else "")
             + "</blockquote>",
@@ -7342,10 +8253,21 @@ def on_callback(call):
         tot_d = m_d + p_d
 
         ikb_ps = types.InlineKeyboardMarkup()
+        ch_lines = []
+        if op_st.get("by_channel"):
+            ch_lines.append("\n\n" + f"{ui_icon('lock')} <b>По каналам ОП (зашло / новых / заявки):</b>")
+            for c_st in op_st["by_channel"]:
+                m_tag = " [заявки]" if c_st.get("is_request") else ""
+                ch_lines.append(
+                    f"   • {escape_html(c_st['title'])}{m_tag}: <b>{c_st['passed_total']}</b> "
+                    f"(новых: <b>{c_st['passed_new']}</b> · заявок: <b>{c_st['requests_total']}</b>)"
+                )
+
         ikb_ps.row(
             ik_btn("Обновить", icon_key="check", callback_data="adm_plat_stats"),
-            ik_btn("Назад в админку", icon_key="crown", callback_data="adm_home"),
+            ik_btn("Каналы ОП", icon_key="lock", callback_data="adm_channels"),
         )
+        ikb_ps.add(ik_btn("Назад в админку", icon_key="crown", callback_data="adm_home"))
         bot.send_message(
             call.message.chat.id,
             f"<blockquote>{ui_icon('downloads')} <b>Статистика скачиваний по платформам</b>\n\n"
@@ -7357,7 +8279,10 @@ def on_callback(call):
             f"   • Прошли ОП: <b>{op_st.get('pc', 0)}</b> чел.\n"
             f"   • Скачали человек: <b>{p_u}</b>\n"
             f"   • Всего скачиваний: <b>{p_d}</b> (файлов: {p_f})\n\n"
-            f"{ui_icon('info')} <b>Итого прошли ОП:</b> {op_st.get('mobile', 0) + op_st.get('pc', 0)} · <b>Скачавших:</b> {tot_u} · <b>Скачиваний:</b> {tot_d}</blockquote>",
+            f"{ui_icon('info')} <b>Итого прошли ОП (уник.):</b> {op_st.get('total_unique', 0)} (новых после ОП: {op_st.get('joined_via_op_unique', 0)})\n"
+            f"{ui_icon('info')} <b>Скачавших:</b> {tot_u} · <b>Скачиваний:</b> {tot_d}"
+            + ("".join(ch_lines) if ch_lines else "")
+            + "</blockquote>",
             reply_markup=ikb_ps,
         )
         return
@@ -8086,66 +9011,7 @@ def on_text(message):
             return
 
         if state == "add_channel":
-            ch_plat = (channel_drafts.get(user_id) or {}).get("platform", "all")
-            chat_ref = None
-            invite_url = ""
-            ch_title = ""
-
-            if message.forward_from_chat and message.forward_from_chat.type == "channel":
-                fchat = message.forward_from_chat
-                chat_ref = str(fchat.id)
-                ch_title = fchat.title or "Канал"
-                if fchat.username:
-                    invite_url = f"https://t.me/{fchat.username}"
-                else:
-                    try:
-                        invite_url = bot.export_chat_invite_link(fchat.id)
-                    except Exception:
-                        bot.send_message(
-                            chat_id,
-                            f"<blockquote>{ui_icon('lock')} Для закрытого канала укажите ID и ссылку:\n<code>{fchat.id} https://t.me/+ссылка</code></blockquote>",
-                        )
-                        return
-            else:
-                parts = text.split()
-                if not parts:
-                    return
-                raw_target = parts[0]
-                if raw_target.startswith("https://t.me/"):
-                    uname = raw_target.split("https://t.me/")[-1].strip("/")
-                    if not uname.startswith("+"):
-                        raw_target = "@" + uname
-
-                chat_ref = raw_target
-                if len(parts) >= 2 and parts[1].startswith("http"):
-                    invite_url = parts[1]
-                elif str(chat_ref).startswith("@"):
-                    invite_url = f"https://t.me/{str(chat_ref).lstrip('@')}"
-
-                try:
-                    info = bot.get_chat(int(chat_ref) if str(chat_ref).lstrip("-").isdigit() else chat_ref)
-                    ch_title = info.title or str(chat_ref)
-                    if not invite_url:
-                        if info.username:
-                            invite_url = f"https://t.me/{info.username}"
-                        else:
-                            invite_url = bot.export_chat_invite_link(info.id)
-                except Exception as e:
-                    if not invite_url:
-                        bot.send_message(
-                            chat_id,
-                            f"<blockquote>{ui_icon('lock')} Не удалось получить канал ({escape_html(e)}). Добавьте бота в админы канала и отправьте <code>@username</code>.</blockquote>",
-                        )
-                        return
-                    ch_title = str(chat_ref)
-
-            add_required_channel(ch_plat, chat_ref, ch_title, invite_url)
-            admin_states.pop(user_id, None)
-            channel_drafts.pop(user_id, None)
-            bot.send_message(
-                chat_id,
-                f"<blockquote>{ui_icon('check')} Канал <b>{escape_html(ch_title)}</b> добавлен в ОП ({platform_label(ch_plat)}).</blockquote>",
-            )
+            process_admin_add_channel_message(message)
             return
 
         if state == "grant_admin":
@@ -8314,10 +9180,43 @@ def handle_chat_join_request(join_req):
     try:
         chat = getattr(join_req, "chat", None)
         user = getattr(join_req, "from_user", None)
+        inv = getattr(join_req, "invite_link", None)
+        inv_url = getattr(inv, "invite_link", "") if inv else ""
         if chat and user:
-            record_join_request(chat.id, user.id, getattr(chat, "username", "") or "")
+            record_join_request(chat.id, user.id, getattr(chat, "username", "") or "", invite_url=inv_url)
     except Exception as e:
         print(f"[JOIN_REQ] Ошибка обработки заявки: {e}")
+
+
+@bot.chat_member_handler()
+def handle_chat_member_update(update):
+    try:
+        chat = getattr(update, "chat", None)
+        new_m = getattr(update, "new_chat_member", None)
+        old_m = getattr(update, "old_chat_member", None)
+        if not chat or not new_m:
+            return
+        user = getattr(new_m, "user", None)
+        if not user or getattr(user, "is_bot", False):
+            return
+        new_st = getattr(new_m, "status", "")
+        old_st = getattr(old_m, "status", "") if old_m else ""
+        cid = str(chat.id)
+        uid = int(user.id)
+        new_is_member = new_st in ("member", "administrator", "creator") or (
+            new_st == "restricted" and bool(getattr(new_m, "is_member", False))
+        )
+        old_is_member = old_st in ("member", "administrator", "creator") or (
+            old_st == "restricted" and bool(getattr(old_m, "is_member", False))
+        )
+        if new_is_member:
+            update_join_request_status(cid, uid, "approved")
+        elif new_st == "kicked":
+            delete_join_request(cid, uid)
+        elif old_is_member and not new_is_member:
+            delete_join_request(cid, uid)
+    except Exception as e:
+        print(f"[CHAT_MEMBER] Ошибка обработки обновления участника: {e}")
 
 
 def main():
@@ -8382,7 +9281,7 @@ def main():
     try:
         while True:
             try:
-                bot.infinity_polling(skip_pending=False, timeout=30, long_polling_timeout=25, allowed_updates=["message", "callback_query", "chat_join_request","pre_checkout_query"])
+                bot.infinity_polling(skip_pending=False, timeout=30, long_polling_timeout=25, allowed_updates=["message", "callback_query", "chat_join_request", "chat_member", "pre_checkout_query"])
             except KeyboardInterrupt:
                 raise
             except Exception as e:
