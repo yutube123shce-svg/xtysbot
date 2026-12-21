@@ -3208,7 +3208,7 @@ button:active{transform:scale(.955)}button:disabled{opacity:.6;cursor:default}
 .feeRow button[aria-pressed=true]{background:#363636;border-color:#aaa}
 .feeRow button:nth-child(2){flex:1.9}.feeRow{margin:8px 0}.feeBox{margin:6px 0 12px}.feeBox .hint{font-size:12px}
 .feeBox label{font-size:14px}.feeBox .adm-field{margin:7px 0 0}.feeRow button:nth-child(n+3){color:var(--gold)}
-.card-thumb img,.card-thumb video{filter:grayscale(1)}
+.card-thumb img,.card-thumb video{filter:none}
 </style>
 </head>
 <body>
