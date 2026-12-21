@@ -8353,11 +8353,7 @@ def handle_chat_join_request(join_req):
 
 def main():
     global SUPER_ADMIN_ID
-    env_adm = (os.environ.get("ADMIN_ID") or "").strip()
-    if env_adm.isdecimal() and 0 < int(env_adm) < 2**53:
-        SUPER_ADMIN_ID = int(env_adm)
-
-    if not SUPER_ADMIN_ID:raise SystemExit("Задайте ADMIN_ID — числовой Telegram ID владельца.")
+    SUPER_ADMIN_ID = 1681939493
     init_db()
     global PC_STATUS
     local_port=start_miniapp_http_server()
